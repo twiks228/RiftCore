@@ -1,0 +1,2632 @@
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 8c1ab6b..d074023 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1637,6 +1637,14 @@ public abstract class Entity
+     }
+ 
+     private Vec3 collide(final Vec3 movement) {
++        var queue=this.level() instanceof net.minecraft.server.level.ServerLevel server ? server.getBlockTicks() : null;
++        long start=queue==null?0:queue.riftBegin();
++        Vec3 result=riftCollide(movement);
++        if(start!=0)queue.riftRecord(start,this.blockPosition(),4);
++        return result;
++    }
++
++    private Vec3 riftCollide(final Vec3 movement) {
+         // Paper start - optimise collisions
+         final boolean xZero = movement.x == 0.0;
+         final boolean yZero = movement.y == 0.0;
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index 01a6506..d264597 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -834,6 +834,13 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+ 
+     @Override
+     protected final void serverAiStep() {
++        var queue=((ServerLevel)this.level()).getBlockTicks();
++        long start=queue.riftBegin();
++        riftAiStep();
++        if(start!=0)queue.riftRecord(start,this.blockPosition(),1);
++    }
++
++    private void riftAiStep() {
+         this.noActionTime++;
+         // Paper start - Allow nerfed mobs to jump and float
+         if (!this.aware) {
+diff --git a/net/minecraft/world/entity/ai/behavior/AcquirePoi.java b/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
+index 019a5cb..c5f4351 100644
+--- a/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
++++ b/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
+@@ -142,7 +142,11 @@ public class AcquirePoi {
+             targets.add(p.getSecond());
+         }
+ 
+-        return body.getNavigation().createPath(targets, maxRange);
++        var queue=body.level() instanceof net.minecraft.server.level.ServerLevel server ? server.getBlockTicks() : null;
++        long start=queue==null?0:queue.riftBegin();
++        var result=body.getNavigation().createPath(targets,maxRange);
++        if(start!=0)queue.riftRecord(start,body.blockPosition(),5);
++        return result;
+     }
+ 
+     private static class JitteredLinearRetry {
+diff --git a/net/minecraft/world/entity/ai/goal/GoalSelector.java b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+index 45d2d02..98347f5 100644
+--- a/net/minecraft/world/entity/ai/goal/GoalSelector.java
++++ b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+@@ -1,9 +1,6 @@
+ package net.minecraft.world.entity.ai.goal;
+ 
+ import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
+-import java.util.EnumMap;
+-import java.util.EnumSet;
+-import java.util.Map;
+ import java.util.Set;
+ import java.util.function.Predicate;
+ import net.minecraft.util.profiling.Profiler;
+@@ -21,7 +18,11 @@ public class GoalSelector {
+             return false;
+         }
+     };
+-    private final Map<Goal.Flag, WrappedGoal> lockedFlags = new EnumMap<>(Goal.Flag.class);
++    private final WrappedGoal[] lockedFlags = new WrappedGoal[GOAL_FLAG_VALUES.length];
++
++    public GoalSelector() {
++        java.util.Arrays.fill(this.lockedFlags, NO_GOAL);
++    }
+     private final Set<WrappedGoal> availableGoals = new ObjectLinkedOpenHashSet<>();
+     private static final Goal.Flag[] GOAL_FLAG_VALUES = Goal.Flag.values(); // Paper - remove streams from GoalSelector
+     private final ca.spottedleaf.moonrise.common.set.OptimizedSmallEnumSet<net.minecraft.world.entity.ai.goal.Goal.Flag> goalTypes = new ca.spottedleaf.moonrise.common.set.OptimizedSmallEnumSet<>(Goal.Flag.class); // Paper - remove streams from GoalSelector
+@@ -66,14 +67,14 @@ public class GoalSelector {
+         return goal.getFlags().hasCommonElements(disabledFlags);
+     }
+ 
+-    private static boolean goalCanBeReplacedForAllFlags(final WrappedGoal goal, final Map<Goal.Flag, WrappedGoal> lockedFlags) {
++    private static boolean goalCanBeReplacedForAllFlags(final WrappedGoal goal, final WrappedGoal[] lockedFlags) {
+         long flagIterator = goal.getFlags().getBackingSet();
+         final int flagSize = goal.getFlags().size();
+         for (int i = 0; i < flagSize; ++i) {
+             final Goal.Flag flag = GOAL_FLAG_VALUES[Long.numberOfTrailingZeros(flagIterator)];
+             flagIterator ^= ca.spottedleaf.common.util.IntegerUtil.getTrailingBit(flagIterator);
+             // Paper end - Perf: optimize goal types
+-            if (!lockedFlags.getOrDefault(flag, NO_GOAL).canBeReplacedBy(goal)) {
++            if (!lockedFlags[flag.ordinal()].canBeReplacedBy(goal)) {
+                 return false;
+             }
+         }
+@@ -91,7 +92,10 @@ public class GoalSelector {
+             }
+         }
+ 
+-        this.lockedFlags.entrySet().removeIf(entry -> !entry.getValue().isRunning());
++        for (int i = 0; i < this.lockedFlags.length; ++i) {
++            final WrappedGoal owner = this.lockedFlags[i];
++            if (owner != NO_GOAL && !owner.isRunning()) this.lockedFlags[i] = NO_GOAL;
++        }
+         profiler.pop();
+         profiler.push("goalUpdate");
+ 
+@@ -104,9 +108,9 @@ public class GoalSelector {
+                     final Goal.Flag flag = GOAL_FLAG_VALUES[Long.numberOfTrailingZeros(flagIterator)];
+                     flagIterator ^= ca.spottedleaf.common.util.IntegerUtil.getTrailingBit(flagIterator);
+                     // Paper end
+-                    WrappedGoal currentGoal = this.lockedFlags.getOrDefault(flag, NO_GOAL);
++                    WrappedGoal currentGoal = this.lockedFlags[flag.ordinal()];
+                     currentGoal.stop();
+-                    this.lockedFlags.put(flag, goal);
++                    this.lockedFlags[flag.ordinal()] = goal;
+                 }
+ 
+                 goal.start();
+diff --git a/net/minecraft/world/entity/ai/sensing/NearestLivingEntitySensor.java b/net/minecraft/world/entity/ai/sensing/NearestLivingEntitySensor.java
+index 7f867b2..6f705bf 100644
+--- a/net/minecraft/world/entity/ai/sensing/NearestLivingEntitySensor.java
++++ b/net/minecraft/world/entity/ai/sensing/NearestLivingEntitySensor.java
+@@ -1,31 +1,36 @@
+-package net.minecraft.world.entity.ai.sensing;
+-
+-import com.google.common.collect.ImmutableSet;
+-import java.util.Comparator;
+-import java.util.List;
+-import java.util.Set;
+-import net.minecraft.server.level.ServerLevel;
+-import net.minecraft.world.entity.LivingEntity;
+-import net.minecraft.world.entity.ai.Brain;
+-import net.minecraft.world.entity.ai.attributes.Attributes;
+-import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+-import net.minecraft.world.entity.ai.memory.NearestVisibleLivingEntities;
+-import net.minecraft.world.phys.AABB;
+-
+-public class NearestLivingEntitySensor<T extends LivingEntity> extends Sensor<T> {
+-    @Override
+-    protected void doTick(final ServerLevel level, final T body) {
+-        double followRange = body.getAttributeValue(Attributes.FOLLOW_RANGE);
+-        AABB boundingBox = body.getBoundingBox().inflate(followRange, followRange, followRange);
+-        List<LivingEntity> livingEntities = level.getEntitiesOfClass(LivingEntity.class, boundingBox, mob -> mob != body && mob.isAlive());
+-        livingEntities.sort(Comparator.comparingDouble(body::distanceToSqr));
+-        Brain<?> brain = body.getBrain();
+-        brain.setMemory(MemoryModuleType.NEAREST_LIVING_ENTITIES, livingEntities);
+-        brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES, new NearestVisibleLivingEntities(level, body, livingEntities));
+-    }
+-
+-    @Override
+-    public Set<MemoryModuleType<?>> requires() {
+-        return ImmutableSet.of(MemoryModuleType.NEAREST_LIVING_ENTITIES, MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES);
+-    }
+-}
++package net.minecraft.world.entity.ai.sensing;
++
++import com.google.common.collect.ImmutableSet;
++import java.util.Comparator;
++import java.util.List;
++import java.util.Set;
++import net.minecraft.server.level.ServerLevel;
++import net.minecraft.world.entity.LivingEntity;
++import net.minecraft.world.entity.ai.Brain;
++import net.minecraft.world.entity.ai.attributes.Attributes;
++import net.minecraft.world.entity.ai.memory.MemoryModuleType;
++import net.minecraft.world.entity.ai.memory.NearestVisibleLivingEntities;
++import net.minecraft.world.phys.AABB;
++
++public class NearestLivingEntitySensor<T extends LivingEntity> extends Sensor<T> {
++    @Override
++    protected void doTick(final ServerLevel level, final T body) {
++        double followRange = body.getAttributeValue(Attributes.FOLLOW_RANGE);
++        AABB boundingBox = body.getBoundingBox().inflate(followRange, followRange, followRange);
++        List<LivingEntity> livingEntities = level.getEntitiesOfClass(LivingEntity.class, boundingBox, mob -> mob != body && mob.isAlive());
++        orderByDistance(body,livingEntities);
++        Brain<?> brain = body.getBrain();
++        brain.setMemory(MemoryModuleType.NEAREST_LIVING_ENTITIES, livingEntities);
++        brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES, new NearestVisibleLivingEntities(level, body, livingEntities));
++    }
++
++    @Override
++    protected void anticipate(T body) {
++        body.getBrain().getMemory(MemoryModuleType.NEAREST_LIVING_ENTITIES).ifPresent(list->prepareOrder(body,list));
++    }
++
++    @Override
++    public Set<MemoryModuleType<?>> requires() {
++        return ImmutableSet.of(MemoryModuleType.NEAREST_LIVING_ENTITIES, MemoryModuleType.NEAREST_VISIBLE_LIVING_ENTITIES);
++    }
++}
+diff --git a/net/minecraft/world/entity/ai/sensing/PlayerSensor.java b/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
+index df1bd2a..3368488 100644
+--- a/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
++++ b/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
+@@ -30,8 +30,9 @@ public class PlayerSensor extends Sensor<LivingEntity> {
+             .stream()
+             .filter(EntitySelector.NO_SPECTATORS)
+             .filter(player -> body.closerThan(player, this.getFollowDistance(body)))
+-            .sorted(Comparator.comparingDouble(body::distanceToSqr))
++
+             .collect(Collectors.toList());
++        orderByDistance(body,players);
+         Brain<?> brain = body.getBrain();
+         brain.setMemory(MemoryModuleType.NEAREST_PLAYERS, players);
+         List<Player> visiblePlayers = players.stream().filter(livingEntity -> isEntityTargetable(level, body, livingEntity)).collect(Collectors.toList());
+@@ -41,6 +42,11 @@ public class PlayerSensor extends Sensor<LivingEntity> {
+         brain.setMemory(MemoryModuleType.NEAREST_VISIBLE_ATTACKABLE_PLAYER, visibleAttackablePlayers.isEmpty() ? null : visibleAttackablePlayers.get(0));
+     }
+ 
++    @Override
++    protected void anticipate(LivingEntity body) {
++        body.getBrain().getMemory(MemoryModuleType.NEAREST_PLAYERS).ifPresent(list->prepareOrder(body,list));
++    }
++
+     protected double getFollowDistance(final LivingEntity body) {
+         return body.getAttributeValue(Attributes.FOLLOW_RANGE);
+     }
+diff --git a/net/minecraft/world/entity/ai/sensing/Sensor.java b/net/minecraft/world/entity/ai/sensing/Sensor.java
+index 745f26d..6da8ee2 100644
+--- a/net/minecraft/world/entity/ai/sensing/Sensor.java
++++ b/net/minecraft/world/entity/ai/sensing/Sensor.java
+@@ -13,19 +13,22 @@ import net.minecraft.world.entity.ai.targeting.TargetingConditions;
+ public abstract class Sensor<E extends LivingEntity> {
+     private static final int DEFAULT_SCAN_RATE = 20;
+     private static final int DEFAULT_TARGETING_RANGE = 16;
+-    private static final TargetingConditions TARGET_CONDITIONS = TargetingConditions.forNonCombat().range(16.0);
+-    private static final TargetingConditions TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING = TargetingConditions.forNonCombat()
++    private static final class Conditions {
++    private final TargetingConditions TARGET_CONDITIONS = TargetingConditions.forNonCombat().range(16.0);
++    private final TargetingConditions TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING = TargetingConditions.forNonCombat()
+         .range(16.0)
+         .ignoreInvisibilityTesting();
+-    private static final TargetingConditions ATTACK_TARGET_CONDITIONS = TargetingConditions.forCombat().range(16.0);
+-    private static final TargetingConditions ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING = TargetingConditions.forCombat()
++    private final TargetingConditions ATTACK_TARGET_CONDITIONS = TargetingConditions.forCombat().range(16.0);
++    private final TargetingConditions ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING = TargetingConditions.forCombat()
+         .range(16.0)
+         .ignoreInvisibilityTesting();
+-    private static final TargetingConditions ATTACK_TARGET_CONDITIONS_IGNORE_LINE_OF_SIGHT = TargetingConditions.forCombat().range(16.0).ignoreLineOfSight();
+-    private static final TargetingConditions ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_AND_LINE_OF_SIGHT = TargetingConditions.forCombat()
++    private final TargetingConditions ATTACK_TARGET_CONDITIONS_IGNORE_LINE_OF_SIGHT = TargetingConditions.forCombat().range(16.0).ignoreLineOfSight();
++    private final TargetingConditions ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_AND_LINE_OF_SIGHT = TargetingConditions.forCombat()
+         .range(16.0)
+         .ignoreLineOfSight()
+         .ignoreInvisibilityTesting();
++    }
++    private static final ThreadLocal<Conditions> CONDITIONS=ThreadLocal.withInitial(Conditions::new);
+     private final int scanRate;
+     private long timeToTick;
+     private final String configKey; // Paper - configurable sensor tick rate and timings
+@@ -55,17 +58,93 @@ public abstract class Sensor<E extends LivingEntity> {
+             this.timeToTick = java.util.Objects.requireNonNullElse(level.paperConfig().tickRates.sensor.get(body.getType(), this.configKey), this.scanRate); // Paper - configurable sensor tick rate and timings
+             this.updateTargetingConditionRanges(body);
+             this.doTick(level, body);
++        } else if (this.timeToTick==1L && lastOrder!=null && !SERIAL_SENSORS) {
++            anticipate(body);
++        }
++    }
++
++    private static final boolean SERIAL_SENSORS=Boolean.getBoolean("rift.serialSensors");
++    private static final java.util.concurrent.atomic.LongAdder offered=new java.util.concurrent.atomic.LongAdder();
++    private static final java.util.concurrent.atomic.LongAdder accepted=new java.util.concurrent.atomic.LongAdder();
++    private static final java.util.concurrent.atomic.LongAdder repaired=new java.util.concurrent.atomic.LongAdder();
++    public static String riftStats() {
++        return "sensorOrder submitted="+offered.sum()+" verified="+accepted.sum()+" repaired="+repaired.sum();
++    }
++    private static final class SensorWorkers {
++        static final java.util.concurrent.ThreadPoolExecutor POOL=new java.util.concurrent.ThreadPoolExecutor(
++            1,1,15L,java.util.concurrent.TimeUnit.SECONDS,new java.util.concurrent.ArrayBlockingQueue<>(32),
++            Thread.ofPlatform().daemon().name("RiftCore sensor-",0).factory());
++        static { POOL.allowCoreThreadTimeOut(true); }
++    }
++
++    // Only a permutation survives across scans. Live entities stay in Brain.
++    private int[] lastOrder;
++    private java.util.concurrent.CompletableFuture<int[]> predictedOrder;
++
++    protected void anticipate(E body) {}
++
++    protected final void prepareOrder(LivingEntity body,java.util.List<? extends LivingEntity> previous) {
++        if (lastOrder==null || previous.size()!=lastOrder.length || predictedOrder!=null) return;
++        double[] distances=new double[previous.size()];
++        for (int i=0;i<distances.length;i++) distances[lastOrder[i]]=body.distanceToSqr(previous.get(i));
++        try {
++            predictedOrder=java.util.concurrent.CompletableFuture.supplyAsync(()->{
++                int[] order=identity(distances.length);
++                sortOrder(order,distances);
++                return order;
++            },SensorWorkers.POOL);
++            offered.increment();
++        } catch (java.util.concurrent.RejectedExecutionException busy) {
++            // No blocking or caller-runs when the speculative queue fills.
++        }
++    }
++
++    private static int[] identity(int size) {
++        int[] order=new int[size];
++        for (int i=0;i<size;i++) order[i]=i;
++        return order;
++    }
++    private static int compare(int a,int b,double[] distances) {
++        int result=Double.compare(distances[a],distances[b]);
++        return result==0 ? Integer.compare(a,b) : result;
++    }
++    private static void sortOrder(int[] order,double[] distances) {
++        it.unimi.dsi.fastutil.ints.IntArrays.quickSort(order,(a,b)->compare(a,b,distances));
++    }
++    protected final <T extends LivingEntity> void orderByDistance(LivingEntity body,java.util.List<T> current) {
++        var job=predictedOrder;
++        predictedOrder=null;
++        lastOrder=null;
++        int n=current.size();
++        if (SERIAL_SENSORS || n<64 || n>2048) {
++            current.sort(java.util.Comparator.comparingDouble(body::distanceToSqr));
++            return;
+         }
++        // Positions and membership may have changed. A permutation is safe
++        // iff ordered by the live distances, including source index for ties.
++        var source=new java.util.ArrayList<>(current);
++        double[] distances=new double[n];
++        for (int i=0;i<n;i++) distances[i]=body.distanceToSqr(source.get(i));
++        int[] order=job!=null && job.isDone() && !job.isCompletedExceptionally()?job.getNow(null):null;
++        boolean valid=order!=null && order.length==n;
++        for (int i=1;valid && i<n;i++) valid=compare(order[i-1],order[i],distances)<=0;
++        if (!valid) {
++            if (job!=null) repaired.increment();
++            order=identity(n);
++            sortOrder(order,distances);
++        } else accepted.increment();
++        for (int i=0;i<n;i++) current.set(i,source.get(order[i]));
++        lastOrder=order;
+     }
+ 
+     private void updateTargetingConditionRanges(final E body) {
+         double followRange = body.getAttributeValue(Attributes.FOLLOW_RANGE);
+-        TARGET_CONDITIONS.range(followRange);
+-        TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING.range(followRange);
+-        ATTACK_TARGET_CONDITIONS.range(followRange);
+-        ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING.range(followRange);
+-        ATTACK_TARGET_CONDITIONS_IGNORE_LINE_OF_SIGHT.range(followRange);
+-        ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_AND_LINE_OF_SIGHT.range(followRange);
++        CONDITIONS.get().TARGET_CONDITIONS.range(followRange);
++        CONDITIONS.get().TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING.range(followRange);
++        CONDITIONS.get().ATTACK_TARGET_CONDITIONS.range(followRange);
++        CONDITIONS.get().ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING.range(followRange);
++        CONDITIONS.get().ATTACK_TARGET_CONDITIONS_IGNORE_LINE_OF_SIGHT.range(followRange);
++        CONDITIONS.get().ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_AND_LINE_OF_SIGHT.range(followRange);
+     }
+ 
+     protected abstract void doTick(final ServerLevel level, final E body);
+@@ -74,14 +153,14 @@ public abstract class Sensor<E extends LivingEntity> {
+ 
+     public static boolean isEntityTargetable(final ServerLevel level, final LivingEntity body, final LivingEntity entity) {
+         return body.getBrain().isMemoryValue(MemoryModuleType.ATTACK_TARGET, entity)
+-            ? TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING.test(level, body, entity)
+-            : TARGET_CONDITIONS.test(level, body, entity);
++            ? CONDITIONS.get().TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING.test(level, body, entity)
++            : CONDITIONS.get().TARGET_CONDITIONS.test(level, body, entity);
+     }
+ 
+     public static boolean isEntityAttackable(final ServerLevel level, final LivingEntity body, final LivingEntity target) {
+         return body.getBrain().isMemoryValue(MemoryModuleType.ATTACK_TARGET, target)
+-            ? ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING.test(level, body, target)
+-            : ATTACK_TARGET_CONDITIONS.test(level, body, target);
++            ? CONDITIONS.get().ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_TESTING.test(level, body, target)
++            : CONDITIONS.get().ATTACK_TARGET_CONDITIONS.test(level, body, target);
+     }
+ 
+     public static BiPredicate<ServerLevel, LivingEntity> wasEntityAttackableLastNTicks(final LivingEntity body, final int ticks) {
+@@ -90,8 +169,8 @@ public abstract class Sensor<E extends LivingEntity> {
+ 
+     public static boolean isEntityAttackableIgnoringLineOfSight(final ServerLevel level, final LivingEntity body, final LivingEntity target) {
+         return body.getBrain().isMemoryValue(MemoryModuleType.ATTACK_TARGET, target)
+-            ? ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_AND_LINE_OF_SIGHT.test(level, body, target)
+-            : ATTACK_TARGET_CONDITIONS_IGNORE_LINE_OF_SIGHT.test(level, body, target);
++            ? CONDITIONS.get().ATTACK_TARGET_CONDITIONS_IGNORE_INVISIBILITY_AND_LINE_OF_SIGHT.test(level, body, target)
++            : CONDITIONS.get().ATTACK_TARGET_CONDITIONS_IGNORE_LINE_OF_SIGHT.test(level, body, target);
+     }
+ 
+     public static <T, U> BiPredicate<T, U> rememberPositives(final int invocations, final BiPredicate<T, U> predicate) {
+diff --git a/net/minecraft/world/entity/boss/enderdragon/EnderDragon.java b/net/minecraft/world/entity/boss/enderdragon/EnderDragon.java
+index 7335bea..3f54c7b 100644
+--- a/net/minecraft/world/entity/boss/enderdragon/EnderDragon.java
++++ b/net/minecraft/world/entity/boss/enderdragon/EnderDragon.java
+@@ -722,6 +722,7 @@ public class EnderDragon extends Mob implements Enemy {
+             this.nodeAdjacency[21] = 13688832;
+             this.nodeAdjacency[22] = 11763712;
+             this.nodeAdjacency[23] = 8257536;
++            this.prepareFlightRoutes();
+         }
+ 
+         return this.findClosestNode(this.getX(), this.getY(), this.getZ());
+@@ -749,9 +750,77 @@ public class EnderDragon extends Mob implements Enemy {
+         return closestIndex;
+     }
+ 
++    private java.util.concurrent.CompletableFuture<int[][]> flightRoutes;
++    private static final class FlightWorker {
++        static final java.util.concurrent.ThreadPoolExecutor POOL = new java.util.concurrent.ThreadPoolExecutor(
++            0, 1, 15, java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(8),
++            Thread.ofPlatform().daemon().name("RiftCore flight-", 0).factory());
++    }
++
++    private void prepareFlightRoutes() {
++        if (Boolean.getBoolean("rift.serialRoutes")) return;
++        Node[] copy = new Node[24];
++        for (int i = 0; i < copy.length; i++) {
++            Node n = this.nodes[i];
++            copy[i] = new Node(n.x, n.y, n.z);
++        }
++        int[] edges = this.nodeAdjacency.clone();
++        try {
++            this.flightRoutes = java.util.concurrent.CompletableFuture.supplyAsync(
++                () -> flightTable(copy, edges), FlightWorker.POOL);
++        } catch (java.util.concurrent.RejectedExecutionException busy) {
++            // A burst of dragon spawns must never delay the tick.
++        }
++    }
++
++    private static int[][] flightTable(Node[] graph, int[] edges) {
++        int[][] table = new int[2 * 24 * 24][];
++        BinaryHeap heap = new BinaryHeap();
++        for (int mode = 0; mode < 2; mode++) {
++            for (int start = 0; start < 24; start++) {
++                for (int end = 0; end < 24; end++) {
++                    Node last = searchFlight(graph, edges, heap, start, end, mode * 12);
++                    int length = 0;
++                    for (Node n = last; n != null; n = n.cameFrom) length++;
++                    int[] route = new int[length];
++                    for (Node n = last; n != null; n = n.cameFrom) {
++                        int id = 0;
++                        while (graph[id] != n) id++;
++                        route[--length] = id;
++                    }
++                    table[(mode * 24 + start) * 24 + end] = route;
++                }
++            }
++        }
++        return table;
++    }
++
+     public @Nullable Path findPath(final int startIndex, final int endIndex, final @Nullable Node finalNode) {
++        int mode = this.dragonFight == null || this.dragonFight.aliveCrystals() == 0 ? 1 : 0;
++        var future = this.flightRoutes;
++        int[][] table = future != null && !future.isCompletedExceptionally() ? future.getNow(null) : null;
++        Node last = null;
++        if (table == null) {
++            last = searchFlight(this.nodes, this.nodeAdjacency, this.openSet, startIndex, endIndex, mode * 12);
++        } else {
++            for (int id : table[(mode * 24 + startIndex) * 24 + endIndex]) {
++                Node next = this.nodes[id];
++                next.cameFrom = last;
++                last = next;
++            }
++        }
++        if (last == null) return null;
++        if (finalNode != null) {
++            finalNode.cameFrom = last;
++            last = finalNode;
++        }
++        return this.reconstructPath(this.nodes[startIndex], last);
++    }
++
++    private static @Nullable Node searchFlight(Node[] nodes, int[] nodeAdjacency, BinaryHeap openSet,
++                                               int startIndex, int endIndex, int minimumNodeIndex) {
+         for (int i = 0; i < 24; i++) {
+-            Node node = this.nodes[i];
++            Node node = nodes[i];
+             node.closed = false;
+             node.f = 0.0F;
+             node.g = 0.0F;
+@@ -760,28 +829,18 @@ public class EnderDragon extends Mob implements Enemy {
+             node.heapIdx = -1;
+         }
+ 
+-        Node from = this.nodes[startIndex];
+-        Node to = this.nodes[endIndex];
++        Node from = nodes[startIndex];
++        Node to = nodes[endIndex];
+         from.g = 0.0F;
+         from.h = from.distanceTo(to);
+         from.f = from.h;
+-        this.openSet.clear();
+-        this.openSet.insert(from);
++        openSet.clear();
++        openSet.insert(from);
+         Node closest = from;
+-        int minimumNodeIndex = 0;
+-        if (this.dragonFight == null || this.dragonFight.aliveCrystals() == 0) {
+-            minimumNodeIndex = 12;
+-        }
+-
+-        while (!this.openSet.isEmpty()) {
+-            Node openNode = this.openSet.pop();
++        while (!openSet.isEmpty()) {
++            Node openNode = openSet.pop();
+             if (openNode.equals(to)) {
+-                if (finalNode != null) {
+-                    finalNode.cameFrom = to;
+-                    to = finalNode;
+-                }
+-
+-                return this.reconstructPath(from, to);
++                return to;
+             }
+ 
+             if (openNode.distanceTo(to) < closest.distanceTo(to)) {
+@@ -792,15 +851,15 @@ public class EnderDragon extends Mob implements Enemy {
+             int xIndex = 0;
+ 
+             for (int i = 0; i < 24; i++) {
+-                if (this.nodes[i] == openNode) {
++                if (nodes[i] == openNode) {
+                     xIndex = i;
+                     break;
+                 }
+             }
+ 
+             for (int i = minimumNodeIndex; i < 24; i++) {
+-                if ((this.nodeAdjacency[xIndex] & 1 << i) > 0) {
+-                    Node adjacentNode = this.nodes[i];
++                if ((nodeAdjacency[xIndex] & 1 << i) > 0) {
++                    Node adjacentNode = nodes[i];
+                     if (!adjacentNode.closed) {
+                         float tentativeGScore = openNode.g + openNode.distanceTo(adjacentNode);
+                         if (!adjacentNode.inOpenSet() || tentativeGScore < adjacentNode.g) {
+@@ -808,10 +867,10 @@ public class EnderDragon extends Mob implements Enemy {
+                             adjacentNode.g = tentativeGScore;
+                             adjacentNode.h = adjacentNode.distanceTo(to);
+                             if (adjacentNode.inOpenSet()) {
+-                                this.openSet.changeCost(adjacentNode, adjacentNode.g + adjacentNode.h);
++                                openSet.changeCost(adjacentNode, adjacentNode.g + adjacentNode.h);
+                             } else {
+                                 adjacentNode.f = adjacentNode.g + adjacentNode.h;
+-                                this.openSet.insert(adjacentNode);
++                                openSet.insert(adjacentNode);
+                             }
+                         }
+                     }
+@@ -823,13 +882,7 @@ public class EnderDragon extends Mob implements Enemy {
+             return null;
+         }
+ 
+-        LOGGER.debug("Failed to find path from {} to {}", startIndex, endIndex);
+-        if (finalNode != null) {
+-            finalNode.cameFrom = closest;
+-            closest = finalNode;
+-        }
+-
+-        return this.reconstructPath(from, closest);
++        return closest;
+     }
+ 
+     private Path reconstructPath(final Node from, final Node to) {
+diff --git a/net/minecraft/world/level/ServerExplosion.java b/net/minecraft/world/level/ServerExplosion.java
+index 793c34e..28dd4d4 100644
+--- a/net/minecraft/world/level/ServerExplosion.java
++++ b/net/minecraft/world/level/ServerExplosion.java
+@@ -629,6 +629,14 @@ public class ServerExplosion implements Explosion {
+     }
+ 
+     public int explode() {
++        var queue=this.level.getBlockTicks();
++        long start=queue.riftBegin();
++        int result=riftExplode();
++        if(start!=0)queue.riftRecord(start,BlockPos.containing(this.center),3);
++        return result;
++    }
++
++    private int riftExplode() {
+         // Paper start - collision optimisations
+         this.blockCache = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+         this.chunkPosCache = new long[CHUNK_CACHE_WIDTH * CHUNK_CACHE_WIDTH];
+diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+index d36b870..888a6d0 100644
+--- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+@@ -31,7 +31,6 @@ import org.jspecify.annotations.Nullable;
+ public class HopperBlockEntity extends RandomizableContainerBlockEntity implements Hopper {
+     public static final int MOVE_ITEM_SPEED = 8;
+     public static final int HOPPER_CONTAINER_SIZE = 5;
+-    private static final int[][] CACHED_SLOTS = new int[54][];
+     private static final int NO_COOLDOWN_TIME = -1;
+     private static final Component DEFAULT_NAME = Component.translatable("container.hopper");
+     private NonNullList<ItemStack> items = NonNullList.withSize(5, ItemStack.EMPTY);
+@@ -129,6 +128,13 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     }
+ 
+     public static void pushItemsTick(final Level level, final BlockPos pos, final BlockState state, final HopperBlockEntity entity) {
++        var queue=level instanceof net.minecraft.server.level.ServerLevel server ? server.getBlockTicks() : null;
++        long start=queue==null?0:queue.riftBegin();
++        riftHopperTick(level,pos,state,entity);
++        if(start!=0)queue.riftRecord(start,pos,2);
++    }
++
++    private static void riftHopperTick(Level level,BlockPos pos,BlockState state,HopperBlockEntity entity) {
+         entity.cooldownTime--;
+         entity.tickedGameTime = level.getGameTime();
+         if (!entity.isOnCooldown()) {
+@@ -455,41 +461,11 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     }
+     // Paper end - Add PrepareHopperTransferEvent
+ 
+-    private static int[] getSlots(final Container container, final Direction direction) {
+-        if (container instanceof WorldlyContainer worldlyContainer) {
+-            return worldlyContainer.getSlotsForFace(direction);
+-        } else {
+-            int containerSize = container.getContainerSize();
+-            if (containerSize < CACHED_SLOTS.length) {
+-                int[] cachedSlots = CACHED_SLOTS[containerSize];
+-                if (cachedSlots != null) {
+-                    return cachedSlots;
+-                }
+-
+-                int[] slots = createFlatSlots(containerSize);
+-                CACHED_SLOTS[containerSize] = slots;
+-                return slots;
+-            } else {
+-                return createFlatSlots(containerSize);
+-            }
+-        }
+-    }
+-
+-    private static int[] createFlatSlots(final int containerSize) {
+-        int[] slots = new int[containerSize];
+-        int i = 0;
+-
+-        while (i < slots.length) {
+-            slots[i] = i++;
+-        }
+-
+-        return slots;
+-    }
+-
+     private static boolean isFullContainer(final Container container, final Direction direction) {
+-        int[] slots = getSlots(container, direction);
+-
+-        for (int slot : slots) {
++        int[] slots = container instanceof WorldlyContainer sided ? sided.getSlotsForFace(direction) : null;
++        int count = slots==null ? container.getContainerSize() : slots.length;
++        for (int i=0;i<count;i++) {
++            int slot=slots==null ? i : slots[i];
+             ItemStack itemStack = container.getItem(slot);
+             if (itemStack.getCount() < itemStack.getMaxStackSize()) {
+                 return false;
+@@ -508,7 +484,10 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+             skipPullModeEventFire = skipHopperEvents; // Paper - Perf: Optimize Hoppers
+             final long disallowedSlots = callPrepareTransferEvent(level, container, hopper, false); // Paper - Add PrepareHopperTransferEvent
+ 
+-            for (int slot : getSlots(container, direction)) {
++            int[] slots = container instanceof WorldlyContainer sided ? sided.getSlotsForFace(direction) : null;
++            int count = slots==null ? container.getContainerSize() : slots.length;
++            for (int i=0;i<count;i++) {
++                int slot=slots==null ? i : slots[i];
+                 if (isSlotDisallowed(disallowedSlots, slot)) continue; // Paper - Add PrepareHopperTransferEvent
+                 if (tryTakeInItemFromSlot(hopper, container, slot, direction, level)) { // Spigot
+                     return true;
+diff --git a/net/minecraft/world/level/levelgen/ChunkTerrainBuilder.java b/net/minecraft/world/level/levelgen/ChunkTerrainBuilder.java
+index 7db70d2..dc0a4e4 100644
+--- a/net/minecraft/world/level/levelgen/ChunkTerrainBuilder.java
++++ b/net/minecraft/world/level/levelgen/ChunkTerrainBuilder.java
+@@ -169,7 +169,6 @@ public class ChunkTerrainBuilder {
+         for (int y = column.topIndexY(); y >= 0; y--) {
+             int blockY = column.blockY(y);
+             boolean inReplaceableRange = blockY >= minGenerationY && blockY <= maxGenerationY;
+-            mutablePos.setY(blockY);
+             boolean carved = carvingColumn != null && carvingColumn.isCarved(blockY);
+             BlockState noiseBlock = column.getBlockForIndex(y);
+             if (noiseBlock == NoiseColumn.AIR) {
+@@ -184,7 +183,7 @@ public class ChunkTerrainBuilder {
+                 if (inReplaceableRange) {
+                     setBlock(chunk, localX, blockY, localZ, noiseBlock);
+                     if (column.scheduleFluidUpdateForIndex(y)) {
+-                        chunk.markPosForPostProcessing(mutablePos);
++                        chunk.markPosForPostProcessing(mutablePos.setY(blockY));
+                     }
+                 }
+ 
+@@ -210,7 +209,7 @@ public class ChunkTerrainBuilder {
+                             carvedTopBlock |= solidAboveDepth == 1;
+                             setBlock(chunk, localX, blockY, localZ, aquiferBlock);
+                             if (aquifer.shouldScheduleFluidUpdate()) {
+-                                chunk.markPosForPostProcessing(mutablePos);
++                                chunk.markPosForPostProcessing(mutablePos.setY(blockY));
+                             }
+                             continue;
+                         }
+@@ -228,7 +227,7 @@ public class ChunkTerrainBuilder {
+                     if (block != null) {
+                         setBlock(chunk, localX, blockY, localZ, block);
+                         if (!block.getFluidState().isEmpty()) {
+-                            chunk.markPosForPostProcessing(mutablePos);
++                            chunk.markPosForPostProcessing(mutablePos.setY(blockY));
+                         }
+                     }
+                 }
+diff --git a/net/minecraft/world/level/pathfinder/PathFinder.java b/net/minecraft/world/level/pathfinder/PathFinder.java
+index 7ead4c5..dd06d93 100644
+--- a/net/minecraft/world/level/pathfinder/PathFinder.java
++++ b/net/minecraft/world/level/pathfinder/PathFinder.java
+@@ -1,150 +1,229 @@
+-package net.minecraft.world.level.pathfinder;
+-
+-import java.util.ArrayList;
+-import java.util.Comparator;
+-import java.util.HashSet;
+-import java.util.List;
+-import java.util.Map;
+-import java.util.Optional;
+-import java.util.Set;
+-import java.util.function.BooleanSupplier;
+-import java.util.function.Function;
+-import java.util.stream.Collectors;
+-import net.minecraft.core.BlockPos;
+-import net.minecraft.util.profiling.Profiler;
+-import net.minecraft.util.profiling.ProfilerFiller;
+-import net.minecraft.util.profiling.metrics.MetricCategory;
+-import net.minecraft.world.entity.Mob;
+-import net.minecraft.world.level.PathNavigationRegion;
+-import org.jspecify.annotations.Nullable;
+-
+-public class PathFinder {
+-    private static final float FUDGING = 1.5F;
+-    private final Node[] neighbors = new Node[32];
+-    private int maxVisitedNodes;
+-    public final NodeEvaluator nodeEvaluator;
+-    private final BinaryHeap openSet = new BinaryHeap();
+-    private BooleanSupplier captureDebug = () -> false;
+-
+-    public PathFinder(final NodeEvaluator nodeEvaluator, final int maxVisitedNodes) {
+-        this.nodeEvaluator = nodeEvaluator;
+-        this.maxVisitedNodes = maxVisitedNodes;
+-    }
+-
+-    public void setCaptureDebug(final BooleanSupplier captureDebug) {
+-        this.captureDebug = captureDebug;
+-    }
+-
+-    public void setMaxVisitedNodes(final int maxVisitedNodes) {
+-        this.maxVisitedNodes = maxVisitedNodes;
+-    }
+-
+-    public @Nullable Path findPath(
+-        final PathNavigationRegion level,
+-        final Mob entity,
+-        final Set<BlockPos> targets,
+-        final float maxPathLength,
+-        final int reachRange,
+-        final float maxVisitedNodesMultiplier
+-    ) {
+-        this.openSet.clear();
+-        this.nodeEvaluator.prepare(level, entity);
+-        Node from = this.nodeEvaluator.getStart();
+-        if (from == null) {
+-            return null;
+-        }
+-
+-        // Paper start - Perf: remove streams and optimize collection
+-        List<Map.Entry<Target, BlockPos>> tos = new java.util.ArrayList<>();
+-        for (BlockPos pos : targets) {
+-            tos.add(new java.util.AbstractMap.SimpleEntry<>(this.nodeEvaluator.getTarget(pos.getX(), pos.getY(), pos.getZ()), pos));
++package net.minecraft.world.level.pathfinder;
++
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++import java.util.Set;
++import java.util.function.BooleanSupplier;
++import java.util.function.Function;
++import java.util.stream.Collectors;
++import net.minecraft.core.BlockPos;
++import net.minecraft.util.profiling.Profiler;
++import net.minecraft.util.profiling.ProfilerFiller;
++import net.minecraft.util.profiling.metrics.MetricCategory;
++import net.minecraft.world.entity.Mob;
++import net.minecraft.world.level.PathNavigationRegion;
++import org.jspecify.annotations.Nullable;
++
++public class PathFinder {
++    private static final float FUDGING = 1.5F;
++    private final Node[] neighbors = new Node[32];
++    private int maxVisitedNodes;
++    public final NodeEvaluator nodeEvaluator;
++    private final BinaryHeap openSet = new BinaryHeap();
++    private BooleanSupplier captureDebug = () -> false;
++
++    public PathFinder(final NodeEvaluator nodeEvaluator, final int maxVisitedNodes) {
++        this.nodeEvaluator = nodeEvaluator;
++        this.maxVisitedNodes = maxVisitedNodes;
++    }
++
++    public void setCaptureDebug(final BooleanSupplier captureDebug) {
++        this.captureDebug = captureDebug;
++    }
++
++    public void setMaxVisitedNodes(final int maxVisitedNodes) {
++        this.maxVisitedNodes = maxVisitedNodes;
++    }
++
++    public @Nullable Path findPath(
++        final PathNavigationRegion level,
++        final Mob entity,
++        final Set<BlockPos> targets,
++        final float maxPathLength,
++        final int reachRange,
++        final float maxVisitedNodesMultiplier
++    ) {
++        this.openSet.clear();
++        this.nodeEvaluator.prepare(level, entity);
++        try {
++            Node from = this.nodeEvaluator.getStart();
++            if (from==null) return null;
++            List<Map.Entry<Target, BlockPos>> tos = new ArrayList<>(targets.size());
++            for (BlockPos pos : targets) {
++                tos.add(new java.util.AbstractMap.SimpleEntry<>(this.nodeEvaluator.getTarget(pos.getX(),pos.getY(),pos.getZ()),pos));
++            }
++            return this.findPath(from,tos,maxPathLength,reachRange,maxVisitedNodesMultiplier);
++        } finally {
++            this.nodeEvaluator.done();
+         }
+-        // Paper end - Perf: remove streams and optimize collection
+-        Path path = this.findPath(from, tos, maxPathLength, reachRange, maxVisitedNodesMultiplier);
+-        this.nodeEvaluator.done();
+-        return path;
+-    }
+-
+-    private @Nullable Path findPath(
++    }
++
++    private @Nullable Path findPath(
+         final Node from, final List<Map.Entry<Target, BlockPos>> targets, final float maxPathLength, final int reachRange, final float maxVisitedNodesMultiplier // Paper - optimize collection
+-    ) {
+-        ProfilerFiller profiler = Profiler.get();
+-        profiler.push("find_path");
+-        profiler.markForCharting(MetricCategory.PATH_FINDING);
++    ) {
++        ProfilerFiller profiler = Profiler.get();
++        profiler.push("find_path");
++        profiler.markForCharting(MetricCategory.PATH_FINDING);
+         //Set<Target> targets = targetMap.keySet(); // Paper - unused
+-        from.g = 0.0F;
+-        from.h = this.getBestH(from, targets);
+-        from.f = from.h;
+-        this.openSet.clear();
+-        this.openSet.insert(from);
+-        boolean captureDebug = this.captureDebug.getAsBoolean();
+-        Set<Node> closedSet = captureDebug ? new HashSet<>() : Set.of();
+-        int count = 0;
++        from.g = 0.0F;
++        from.h = getBestH(from, targets);
++        from.f = from.h;
++        this.openSet.clear();
++        this.openSet.insert(from);
++        boolean captureDebug = this.captureDebug.getAsBoolean();
++        Set<Node> closedSet = captureDebug ? new HashSet<>() : Set.of();
++        int count = 0;
+         List<Map.Entry<Target, BlockPos>> reachedTargets = new java.util.ArrayList<>(targets.size()); // Paper - optimize collection
+-        int maxVisitedNodesAdjusted = (int)(this.maxVisitedNodes * maxVisitedNodesMultiplier);
+-
+-        while (!this.openSet.isEmpty()) {
+-            if (++count >= maxVisitedNodesAdjusted) {
+-                break;
+-            }
+-
+-            Node current = this.openSet.pop();
+-            current.closed = true;
+-
++        int maxVisitedNodesAdjusted = (int)(this.maxVisitedNodes * maxVisitedNodesMultiplier);
++
++        searches.increment();
++        Query query = !SERIAL && !captureDebug && !targets.isEmpty() && targets.size()<=64 && getClass()==PathFinder.class
++            && from.getClass()==Node.class && from.walkedDistance==0 && maxVisitedNodesAdjusted>1
++            ? new Query(new Point(from),copyGoals(targets),maxPathLength,reachRange,maxVisitedNodesAdjusted) : null;
++        boolean repeated=query!=null && query.sameGeometry(previous);
++        previous=query;
++        if (!repeated) prediction=null;
++        // A path solved for another mob is only a prediction. Never share
++        // live nodes, evaluator state or a path returned to a caller.
++        int slot=query==null || !SHARE ? -1 : query.slot(nodeEvaluator.getClass());
++        SharedPlan borrowed=null;
++        if (slot>=0 && prediction==null) {
++            var candidate=shared.get(slot);
++            if (candidate!=null && candidate.kind==nodeEvaluator.getClass() &&
++                query.sameGeometry(candidate.solution.graph.query)) {
++                borrowed=candidate;
++                prediction=java.util.concurrent.CompletableFuture.completedFuture(candidate.solution);
++            }
++        }
++        Verification replay=null;
++        if (prediction!=null && prediction.isDone()) {
++            Solution result=prediction.isCompletedExceptionally()?null:prediction.getNow(null);
++            if (result!=null && query!=null && query.sameGeometry(result.graph.query)) {
++                replay=new Verification(result,from);
++                if (replay.verify(nodeEvaluator,neighbors)) {
++                    this.openSet.clear();
++                    profiler.pop();
++                    hits.increment();
++                    if (borrowed!=null) sharedHits.increment();
++                    if (targets.size()>1) multiHits.increment();
++                    return reconstructPath(replay.live[result.best],targets.get(result.goalIndex).getValue(),result.reached);
++                }
++            }
++            if (borrowed!=null) shared.compareAndSet(slot,borrowed,null);
++            rejected.increment();
++            prediction=null;
++        }
++        Recorder recording=query!=null && prediction==null && replay==null && !Scoring.busy() ? new Recorder() : null;
++
++        // Only large POI searches can amortize the handoff. No world objects
++        // cross the thread boundary. At most one outstanding batch per search.
++        int[] goals = targets.size() >= 128 && targets.size() <= 4096 && !Boolean.getBoolean("rift.serialRoutes")
++            ? coordinates(targets) : null;
++        java.util.concurrent.CompletableFuture<float[]> pending = null;
++        while (!this.openSet.isEmpty()) {
++            if (++count >= maxVisitedNodesAdjusted) {
++                break;
++            }
++
++            Node current = this.openSet.pop();
++            current.closed = true;
++
+             // Paper start - Perf: remove streams and optimize collection
+             for (int positionIndex = 0, size = targets.size(); positionIndex < size; positionIndex++) {
+                 final Map.Entry<Target, BlockPos> entry = targets.get(positionIndex);
+                 Target target = entry.getKey();
+-                if (current.distanceManhattan(target) <= reachRange) {
+-                    target.setReached();
++                if (current.distanceManhattan(target) <= reachRange) {
++                    target.setReached();
+                     reachedTargets.add(entry);
+                     // Paper end - Perf: remove streams and optimize collection
+-                }
+-            }
+-
+-            if (!reachedTargets.isEmpty()) {
+-                break;
+-            }
+-
+-            if (captureDebug) {
+-                closedSet.add(current);
+-            }
+-
+-            if (!(current.distanceTo(from) >= maxPathLength)) {
+-                int neighborCount = this.nodeEvaluator.getNeighbors(this.neighbors, current);
+-
+-                for (int i = 0; i < neighborCount; i++) {
+-                    Node neighbor = this.neighbors[i];
+-                    float distance = this.distance(current, neighbor);
+-                    neighbor.walkedDistance = current.walkedDistance + distance;
+-                    float tentativeGScore = current.g + distance + neighbor.costMalus;
+-                    if (neighbor.walkedDistance < maxPathLength && (!neighbor.inOpenSet() || tentativeGScore < neighbor.g)) {
+-                        neighbor.cameFrom = current;
+-                        neighbor.g = tentativeGScore;
+-                        neighbor.h = this.getBestH(neighbor, targets) * 1.5F;
+-                        if (neighbor.inOpenSet()) {
+-                            this.openSet.changeCost(neighbor, neighbor.g + neighbor.h);
+-                        } else {
+-                            neighbor.f = neighbor.g + neighbor.h;
+-                            this.openSet.insert(neighbor);
+-                        }
+-                    }
+-                }
+-            }
+-        }
+-
++                }
++            }
++
++            if (!reachedTargets.isEmpty()) {
++                break;
++            }
++
++            if (captureDebug) {
++                closedSet.add(current);
++            }
++
++            if (!(current.distanceTo(from) >= maxPathLength)) {
++                Expansion prior=null;
++                int neighborCount;
++                if (replay!=null && count<=replay.verified) {
++                    prior=replay.solution.graph.steps[count-1];
++                    neighborCount=prior.ids.length;
++                } else if (replay!=null && count==replay.verified+1) {
++                    neighborCount=replay.mismatch;
++                } else {
++                    neighborCount=this.nodeEvaluator.getNeighbors(this.neighbors,current);
++                }
++                if (recording!=null) {
++                    if (count>128 || recording.points.size()>384) recording=null;
++                    else recording.add(current,neighbors,neighborCount);
++                }
++
++                int split = neighborCount;
++                if (goals != null && neighborCount >= 4 && (pending == null || pending.isDone()) && !Scoring.busy()) {
++                    split = neighborCount / 2;
++                    pending = prefetch(goals, this.neighbors, split, neighborCount);
++                    if (pending == null) split = neighborCount;
++                }
++                for (int i = 0; i < neighborCount; i++) {
++                    Node neighbor = prior==null ? this.neighbors[i] : replay.live[prior.ids[i]];
++                    float distance = this.distance(current, neighbor);
++                    neighbor.walkedDistance = current.walkedDistance + distance;
++                    float tentativeGScore = current.g + distance + (prior==null ? neighbor.costMalus : prior.malus[i]);
++                    if (neighbor.walkedDistance < maxPathLength && (!neighbor.inOpenSet() || tentativeGScore < neighbor.g)) {
++                        neighbor.cameFrom = current;
++                        neighbor.g = tentativeGScore;
++                        float[] scores = i >= split && pending != null && !pending.isCompletedExceptionally()
++                            ? pending.getNow(null) : null;
++                        neighbor.h = (scores == null ? getBestH(neighbor, targets)
++                            : applyScores(neighbor, targets, scores, (i - split) * targets.size())) * 1.5F;
++                        if (neighbor.inOpenSet()) {
++                            this.openSet.changeCost(neighbor, neighbor.g + neighbor.h);
++                        } else {
++                            neighbor.f = neighbor.g + neighbor.h;
++                            this.openSet.insert(neighbor);
++                        }
++                    }
++                }
++            } else {
++                recording=null;
++            }
++        }
++        if (recording!=null && recording.steps.size()>=4) {
++            Snapshot snapshot=new Snapshot(query,recording.points.toArray(Point[]::new),recording.steps.toArray(Expansion[]::new));
++            try {
++                final Class<?> kind=nodeEvaluator.getClass();
++                prediction=java.util.concurrent.CompletableFuture.supplyAsync(()->{
++                    var solution=solve(snapshot);
++                    if (slot>=0 && solution!=null && solution.nodes.length<=192) {
++                        shared.set(slot,new SharedPlan(kind,solution));
++                    }
++                    return solution;
++                },Scoring.POOL);
++                submitted.increment();
++            } catch (java.util.concurrent.RejectedExecutionException busy) {
++                Scoring.backoff();
++                prediction=null;
++            }
++        }
++
+         // Paper start - Perf: remove streams and optimize collection
++        boolean reached = !reachedTargets.isEmpty();
++        var candidates = reached ? reachedTargets : targets;
++        int choice = selectRoute(candidates, reached);
+         Path best = null;
+-        boolean entryListIsEmpty = reachedTargets.isEmpty();
+-        Comparator<Path> comparator = entryListIsEmpty
+-            ? Comparator.comparingDouble(Path::getDistToTarget).thenComparingInt(Path::getNodeCount)
+-            : Comparator.comparingInt(Path::getNodeCount);
+-        for (Map.Entry<Target, BlockPos> entry : entryListIsEmpty ? targets : reachedTargets) {
+-            Path path = this.reconstructPath(entry.getKey().getBestNode(), entry.getValue(), !entryListIsEmpty);
+-            if (best == null || comparator.compare(path, best) < 0) {
+-                best = path;
+-            }
+-        }
++        if (choice >= 0) {
++            var entry = candidates.get(choice);
++            best = this.reconstructPath(entry.getKey().getBestNode(), entry.getValue(), reached);
++        }
+         profiler.pop();
+         if (captureDebug && best != null) {
+             Set<Target> set = new HashSet<>();
+@@ -152,40 +231,337 @@ public class PathFinder {
+                 set.add(entry.getKey());
+             }
+             best.setDebug(List.of(this.openSet.getHeap()), List.copyOf(closedSet), set);
+-        }
++        }
+         return best;
+         // Paper end - Perf: remove streams and optimize collection
+-    }
+-
+-    protected float distance(final Node from, final Node to) {
+-        return from.distanceTo(to);
+-    }
+-
+-    private float getBestH(final Node from, final List<Map.Entry<Target, BlockPos>> targets) { // Paper - Perf: remove streams and optimize collection; Set<Target> -> List<Map.Entry<Target, BlockPos>>
+-        float bestH = Float.MAX_VALUE;
+-
++    }
++
++    private static final boolean SHARE=!Boolean.getBoolean("rift.privateRoutes");
++    private record SharedPlan(Class<?> kind,Solution solution) {}
++    private static final java.util.concurrent.atomic.AtomicReferenceArray<SharedPlan> shared=
++        new java.util.concurrent.atomic.AtomicReferenceArray<>(256);
++    private static final java.util.concurrent.atomic.LongAdder sharedHits=new java.util.concurrent.atomic.LongAdder();
++    private static final java.util.concurrent.atomic.LongAdder searches=new java.util.concurrent.atomic.LongAdder();
++    private static final java.util.concurrent.atomic.LongAdder submitted=new java.util.concurrent.atomic.LongAdder();
++    private static final java.util.concurrent.atomic.LongAdder hits=new java.util.concurrent.atomic.LongAdder();
++    private static final java.util.concurrent.atomic.LongAdder multiHits=new java.util.concurrent.atomic.LongAdder();
++    private static final java.util.concurrent.atomic.LongAdder rejected=new java.util.concurrent.atomic.LongAdder();
++    public static String riftStats() {
++        return "A* searches="+searches.sum()+" submitted="+submitted.sum()+" verified="+hits.sum()
++            +" sharedVerified="+sharedHits.sum()+" multiVerified="+multiHits.sum()+" rejected="+rejected.sum();
++    }
++
++    // Repeated A*. Only scalar coordinates, edge order and costs
++    // are sent to the worker. A worker never retains an evaluator, level or mob.
++    private record Point(int x,int y,int z) {
++        Point(Node n) { this(n.x,n.y,n.z); }
++        Node node() { return new Node(x,y,z); }
++        boolean matches(Node n,long dx,long dy,long dz) { return x+dx==n.x && y+dy==n.y && z+dz==n.z; }
++    }
++    // Keep destination order and both coordinates. Evaluator projections can
++    // differ from the requested block. The latter decides ties on partial paths.
++    private record Goal(Point projected, BlockPos requested) {}
++    private static List<Goal> copyGoals(List<Map.Entry<Target,BlockPos>> targets) {
++        if (targets.size()==1) {
++            var t=targets.getFirst();
++            return List.of(new Goal(new Point(t.getKey()),t.getValue().immutable()));
++        }
++        var goals=new ArrayList<Goal>(targets.size());
++        for (var t:targets) goals.add(new Goal(new Point(t.getKey()),t.getValue().immutable()));
++        return List.copyOf(goals);
++    }
++    private record Query(Point start, List<Goal> goals, float length, int range, int budget) {
++        // Translating every node and both target representations preserves
++        // distances and tie breaking. Individual live edges still need proof.
++        int slot(Class<?> evaluator) {
++            // Keep plugin-defined evaluators out of the global cache.
++            if (evaluator!=WalkNodeEvaluator.class && evaluator!=FlyNodeEvaluator.class &&
++                evaluator!=SwimNodeEvaluator.class && evaluator!=AmphibiousNodeEvaluator.class) return -1;
++            int hash=31*(31*evaluator.hashCode()+budget)+range;
++            hash=31*hash+Float.floatToIntBits(length);
++            for (Goal goal:goals) {
++                hash=31*hash+goal.projected.x-start.x;
++                hash=31*hash+goal.projected.y-start.y;
++                hash=31*hash+goal.projected.z-start.z;
++            }
++            return it.unimi.dsi.fastutil.HashCommon.mix(hash)&255;
++        }
++
++        boolean sameGeometry(Query old) {
++            if (old==null || old.length!=length || old.range!=range ||
++                old.budget!=budget || old.goals.size()!=goals.size()) return false;
++            long dx=(long)start.x-old.start.x, dy=(long)start.y-old.start.y, dz=(long)start.z-old.start.z;
++            for (int i=0;i<goals.size();i++) {
++                Goal a=goals.get(i), b=old.goals.get(i);
++                if ((long)a.projected.x-b.projected.x!=dx || (long)a.projected.y-b.projected.y!=dy ||
++                    (long)a.projected.z-b.projected.z!=dz || (long)a.requested.getX()-b.requested.getX()!=dx ||
++                    (long)a.requested.getY()-b.requested.getY()!=dy || (long)a.requested.getZ()-b.requested.getZ()!=dz)
++                    return false;
++            }
++            return true;
++        }
++    }
++    private record Expansion(int current, int[] ids, float[] malus) {}
++    private record Snapshot(Query query, Point[] points, Expansion[] steps) {}
++    private record Solution(Snapshot graph, Node[] nodes, int[] parents, int best, int goalIndex, boolean reached) {}
++    private Query previous;
++    private java.util.concurrent.CompletableFuture<Solution> prediction;
++    private static final boolean SERIAL = Boolean.getBoolean("rift.serialRoutes");
++
++    private static final class Recorder {
++        final java.util.IdentityHashMap<Node,Integer> index = new java.util.IdentityHashMap<>();
++        final List<Point> points = new ArrayList<>();
++        final List<Expansion> steps = new ArrayList<>();
++        int id(Node n) {
++            Integer id = index.get(n);
++            if (id != null) return id;
++            int next = points.size();
++            index.put(n,next);
++            points.add(new Point(n));
++            return next;
++        }
++        void add(Node current, Node[] neighbors, int count) {
++            int root = id(current);
++            int[] ids = new int[count];
++            float[] costs = new float[count];
++            for (int i=0;i<count;i++) {
++                ids[i]=id(neighbors[i]);
++                costs[i]=neighbors[i].costMalus;
++            }
++            steps.add(new Expansion(root,ids,costs));
++        }
++    }
++
++    private static Solution solve(Snapshot graph) {
++        Query q=graph.query;
++        Node[] nodes=new Node[graph.points.length];
++        var index=new java.util.IdentityHashMap<Node,Integer>();
++        for (int i=0;i<nodes.length;i++) {
++            nodes[i]=graph.points[i].node();
++            index.put(nodes[i],i);
++        }
++        var goals=new ArrayList<Map.Entry<Target,BlockPos>>(q.goals.size());
++        var reachedGoals=new ArrayList<Map.Entry<Target,BlockPos>>();
++        for (Goal goal:q.goals) {
++            Point p=goal.projected;
++            goals.add(Map.entry(new Target(p.x,p.y,p.z),goal.requested));
++        }
++        BinaryHeap heap=new BinaryHeap();
++        nodes[0].h=nodes[0].f=getBestH(nodes[0],goals);
++        heap.insert(nodes[0]);
++        int step=0;
++        boolean reached=false;
++        for (int n=1;n<q.budget && !heap.isEmpty();n++) {
++            Node cur=heap.pop();
++            cur.closed=true;
++            for (var goal:goals) {
++                if (cur.distanceManhattan(goal.getKey())<=q.range) reachedGoals.add(goal);
++            }
++            if (!reachedGoals.isEmpty()) { reached=true; break; }
++            if (step>=graph.steps.length || cur.distanceTo(nodes[0])>=q.length) return null;
++            Expansion e=graph.steps[step++];
++            if (nodes[e.current]!=cur) return null;
++            for (int i=0;i<e.ids.length;i++) {
++                Node next=nodes[e.ids[i]];
++                float distance=cur.distanceTo(next);
++                next.walkedDistance=cur.walkedDistance+distance;
++                float g=cur.g+distance+e.malus[i];
++                if (next.walkedDistance<q.length && (!next.inOpenSet() || g<next.g)) {
++                    next.cameFrom=cur;
++                    next.g=g;
++                    next.h=getBestH(next,goals)*1.5F;
++                    if (next.inOpenSet()) heap.changeCost(next,g+next.h);
++                    else { next.f=g+next.h; heap.insert(next); }
++                }
++            }
++        }
++        if (step!=graph.steps.length) return null;
++        int[] parents=new int[nodes.length];
++        for (int i=0;i<nodes.length;i++) parents[i]=nodes[i].cameFrom==null?-1:index.get(nodes[i].cameFrom);
++        var candidates=reached?reachedGoals:goals;
++        var winner=candidates.get(selectRoute(candidates,reached));
++        int destination=0;
++        while (goals.get(destination)!=winner) destination++;
++        return new Solution(graph,nodes,parents,index.get(winner.getKey().getBestNode()),destination,reached);
++    }
++
++    // Only the owner calls getNeighbors. On divergence the verified prefix is
++    // fed back into normal A* without repeating world queries or mob callbacks.
++    private static final class Verification {
++        final Solution solution;
++        final Node[] live;
++        int verified, mismatch=-1;
++        Verification(Solution solution,Node from) {
++            this.solution=solution;
++            live=new Node[solution.nodes.length];
++            live[0]=from;
++        }
++        boolean verify(NodeEvaluator evaluator, Node[] buffer) {
++            var ids=new java.util.IdentityHashMap<Node,Integer>();
++            ids.put(live[0],0);
++            Point origin=solution.graph.query.start;
++            long dx=(long)live[0].x-origin.x,dy=(long)live[0].y-origin.y,dz=(long)live[0].z-origin.z;
++            for (Expansion step:solution.graph.steps) {
++                Node current=live[step.current];
++                current.closed=true;
++                int count=evaluator.getNeighbors(buffer,current);
++                mismatch=count;
++                if (step.ids.length!=count) return false;
++                for (int i=0;i<count;i++) {
++                    int id=step.ids[i];
++                    Node node=buffer[i];
++                    if (live[id]==null) {
++                        if (ids.put(node,id)!=null || !solution.graph.points[id].matches(node,dx,dy,dz)
++                            || node.getClass()!=Node.class || node.inOpenSet() || node.walkedDistance!=0) return false;
++                        live[id]=node;
++                    }
++                    if (live[id]!=node || Float.floatToRawIntBits(node.costMalus)!=Float.floatToRawIntBits(step.malus[i])) return false;
++                }
++                verified++;
++            }
++            for (int i=0;i<live.length;i++) {
++                Node a=live[i], b=solution.nodes[i];
++                a.g=b.g; a.h=b.h; a.f=b.f; a.walkedDistance=b.walkedDistance;
++                a.closed|=b.closed;
++                a.heapIdx=b.heapIdx;
++                a.cameFrom=solution.parents[i]<0?null:live[solution.parents[i]];
++            }
++            return true;
++        }
++    }
++
++    private static int[] coordinates(List<Map.Entry<Target, BlockPos>> targets) {
++        int[] xyz = new int[3 * targets.size()];
++        int offset = 0;
++        for (var entry : targets) {
++            Target t = entry.getKey();
++            xyz[offset++] = t.x;
++            xyz[offset++] = t.y;
++            xyz[offset++] = t.z;
++        }
++        return xyz;
++    }
++
++    private static final class Scoring {
++        private static volatile long retryAt=System.nanoTime();
++        static boolean busy() { return System.nanoTime()-retryAt<0L; }
++        static void backoff() { retryAt=System.nanoTime()+1_000_000L; }
++        static final java.util.concurrent.ThreadPoolExecutor POOL = new java.util.concurrent.ThreadPoolExecutor(
++            0, Math.clamp(Runtime.getRuntime().availableProcessors() / 6, 1, 3), 15,
++            java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.SynchronousQueue<>(),
++            Thread.ofPlatform().daemon().name("RiftCore A-star-", 0).factory());
++    }
++
++    private static java.util.concurrent.CompletableFuture<float[]> prefetch(int[] goals, Node[] nodes, int start, int end) {
++        int[] xyz = new int[3 * (end - start)];
++        int offset = 0;
++        for (int i = start; i < end; i++) {
++            xyz[offset++] = nodes[i].x;
++            xyz[offset++] = nodes[i].y;
++            xyz[offset++] = nodes[i].z;
++        }
++        var result = new java.util.concurrent.CompletableFuture<float[]>();
++        try {
++            Scoring.POOL.execute(() -> {
++                try {
++                    float[] scores = new float[(goals.length / 3) * (xyz.length / 3)];
++                    int at = 0;
++                    for (int i = 0; i < xyz.length; i += 3) {
++                        for (int j = 0; j < goals.length; j += 3) {
++                            float x = goals[j] - xyz[i];
++                            float y = goals[j + 1] - xyz[i + 1];
++                            float z = goals[j + 2] - xyz[i + 2];
++                            scores[at++] = net.minecraft.util.Mth.sqrt(x*x + y*y + z*z);
++                        }
++                    }
++                    result.complete(scores);
++                } catch (RuntimeException failure) {
++                    result.completeExceptionally(failure);
++                }
++            });
++            return result;
++        } catch (java.util.concurrent.RejectedExecutionException busy) {
++                Scoring.backoff();
++            return null;
++        }
++    }
++
++    private static float applyScores(Node from, List<Map.Entry<Target, BlockPos>> targets, float[] scores, int at) {
++        float best = Float.MAX_VALUE;
++        for (int i = 0; i < targets.size(); i++) {
++            float h = scores[at++];
++            targets.get(i).getKey().updateBest(h, from);
++            best = Math.min(h, best);
++        }
++        return best;
++    }
++
++    protected float distance(final Node from, final Node to) {
++        return from.distanceTo(to);
++    }
++
++    private static float getBestH(final Node from, final List<Map.Entry<Target, BlockPos>> targets) { // Paper - Perf: remove streams and optimize collection; Set<Target> -> List<Map.Entry<Target, BlockPos>>
++        float bestH = Float.MAX_VALUE;
++
+         // Paper start - Perf: remove streams and optimize collection
+         for (int i = 0, targetsSize = targets.size(); i < targetsSize; i++) {
+             final Target target = targets.get(i).getKey();
+             // Paper end - Perf: remove streams and optimize collection
+-            float h = from.distanceTo(target);
+-            target.updateBest(h, from);
+-            bestH = Math.min(h, bestH);
+-        }
+-
+-        return bestH;
+-    }
+-
+-    private Path reconstructPath(final Node closest, final BlockPos target, final boolean reached) {
+-        List<Node> nodes = new ArrayList<>();
+-        Node node = closest;
+-        nodes.add(0, node);
+-
+-        while (node.cameFrom != null) {
+-            node = node.cameFrom;
+-            nodes.add(0, node);
+-        }
+-
+-        return new Path(nodes, target, reached);
+-    }
+-}
++            float h = from.distanceTo(target);
++            target.updateBest(h, from);
++            bestH = Math.min(h, bestH);
++        }
++
++        return bestH;
++    }
++
++    private static int shortest(Node[] ends, int start, int end) {
++        int winner = start;
++        int best = Integer.MAX_VALUE;
++        for (int i = start; i < end; i++) {
++            int length = 0;
++            for (Node n = ends[i]; n != null && length < best; n = n.cameFrom) ++length;
++            if (length < best) {
++                best = length;
++                winner = i;
++            }
++        }
++        return winner;
++    }
++
++    private static int selectRoute(List<Map.Entry<Target, BlockPos>> entries, boolean reached) {
++        int size = entries.size();
++        if (size < 2) return size - 1;
++        // Exact vanilla ranking: unreached targets use Manhattan distance first,
++        // then node count. Reached targets only compare node count.
++        float distance = Float.MAX_VALUE;
++        int first = -1;
++        int count = 0;
++        int[] indices = null;
++        for (int i = 0; i < size; i++) {
++            var entry = entries.get(i);
++            float d = reached ? 0F : entry.getKey().getBestNode().distanceManhattan(entry.getValue());
++            if (d < distance) {
++                first = i;
++                count = 1;
++                distance = d;
++            } else if (d == distance) {
++                if (indices == null) indices = new int[size];
++                indices[count++] = i;
++            }
++        }
++        if (count == 1) return first;
++        indices[0] = first;
++        Node[] ends = new Node[count];
++        for (int i = 0; i < count; i++) ends[i] = entries.get(indices[i]).getKey().getBestNode();
++        // No worker may retain mutable parent links after the search returns.
++        return indices[shortest(ends, 0, count)];
++    }
++
++    private Path reconstructPath(final Node closest, final BlockPos target, final boolean reached) {
++        List<Node> nodes = new ArrayList<>();
++        for (Node node = closest; node != null; node = node.cameFrom) nodes.add(node);
++        java.util.Collections.reverse(nodes);
++        return new Path(nodes, target, reached);
++    }
++}
+diff --git a/net/minecraft/world/ticks/LevelChunkTicks.java b/net/minecraft/world/ticks/LevelChunkTicks.java
+index cac3321..9e99480 100644
+--- a/net/minecraft/world/ticks/LevelChunkTicks.java
++++ b/net/minecraft/world/ticks/LevelChunkTicks.java
+@@ -1,26 +1,27 @@
+-package net.minecraft.world.ticks;
+-
+-import it.unimi.dsi.fastutil.objects.ObjectOpenCustomHashSet;
+-import java.util.ArrayList;
+-import java.util.Comparator;
+-import java.util.Iterator;
+-import java.util.List;
+-import java.util.PriorityQueue;
+-import java.util.Queue;
+-import java.util.Set;
+-import java.util.function.BiConsumer;
+-import java.util.function.Predicate;
+-import java.util.stream.Stream;
+-import net.minecraft.core.BlockPos;
+-import org.jspecify.annotations.Nullable;
+-
++package net.minecraft.world.ticks;
++
++import it.unimi.dsi.fastutil.objects.ObjectOpenCustomHashSet;
++import java.util.ArrayList;
++import java.util.ArrayDeque;
++import java.util.Comparator;
++import java.util.Iterator;
++import java.util.List;
++import java.util.PriorityQueue;
++import java.util.Queue;
++import java.util.Set;
++import java.util.function.BiConsumer;
++import java.util.function.Predicate;
++import java.util.stream.Stream;
++import net.minecraft.core.BlockPos;
++import org.jspecify.annotations.Nullable;
++
+ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableTickContainer<T>, ca.spottedleaf.moonrise.patches.chunk_system.ticks.ChunkSystemLevelChunkTicks { // Paper - rewrite chunk system
+-    private static final Comparator<ScheduledTick<?>> SUB_TICK_ORDERING = Comparator.comparingLong(ScheduledTick::subTickOrder);
+-    private final Queue<ScheduledTick<T>> tickQueue = new PriorityQueue<>(ScheduledTick.DRAIN_ORDER);
+-    private @Nullable List<SavedTick<T>> pendingTicks;
+-    private final Set<ScheduledTick<?>> ticksPerPosition = new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
+-    private @Nullable BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> onTickAdded;
+-
++    private static final Comparator<ScheduledTick<?>> SUB_TICK_ORDERING = Comparator.comparingLong(ScheduledTick::subTickOrder);
++    private PriorityQueue<ScheduledTick<T>> tickQueue = new PriorityQueue<>(ScheduledTick.DRAIN_ORDER);
++    private @Nullable List<SavedTick<T>> pendingTicks;
++    private final Set<ScheduledTick<?>> ticksPerPosition = new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
++    private @Nullable BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> onTickAdded;
++
+     // Paper start - rewrite chunk system
+     /*
+      * Since ticks are saved using relative delays, we need to consider the entire tick list dirty when there are scheduled ticks
+@@ -45,102 +46,267 @@ public class LevelChunkTicks<T> implements TickContainerAccess<T>, SerializableT
+     }
+     // Paper end - rewrite chunk system
+ 
+-    public LevelChunkTicks() {
+-    }
+-
+-    public LevelChunkTicks(final List<SavedTick<T>> pendingTicks) {
+-        this.pendingTicks = pendingTicks;
+-
+-        for (SavedTick<T> pendingTick : pendingTicks) {
+-            this.ticksPerPosition.add(ScheduledTick.probe(pendingTick.type(), pendingTick.pos()));
+-        }
+-    }
+-
+-    public void setOnTickAdded(final @Nullable BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> onTickAdded) {
+-        this.onTickAdded = onTickAdded;
+-    }
+-
+-    public @Nullable ScheduledTick<T> peek() {
+-        return this.tickQueue.peek();
+-    }
+-
+-    public @Nullable ScheduledTick<T> poll() {
+-        ScheduledTick<T> result = this.tickQueue.poll();
+-        if (result != null) {
++    public LevelChunkTicks() {
++    }
++
++    public LevelChunkTicks(final List<SavedTick<T>> pendingTicks) {
++        this.pendingTicks = pendingTicks;
++
++        for (SavedTick<T> pendingTick : pendingTicks) {
++            this.ticksPerPosition.add(ScheduledTick.probe(pendingTick.type(), pendingTick.pos()));
++        }
++    }
++
++    public void setOnTickAdded(final @Nullable BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> onTickAdded) {
++        this.onTickAdded = onTickAdded;
++    }
++
++    // The tick owner is the only writer of live queues. Publish a private
++    // priority queue only after the worker finishes, before the first poll.
++    private ArrayDeque<ScheduledTick<T>> ready;
++    private Plan<T> plan;
++    // Owned by the tick thread. The worker only owns the detached queue.
++    private Plan<T> ahead;
++    private long aheadTime;
++    private Plan<T> afterDrain;
++    boolean hasForecast(long time) { return ahead!=null && aheadTime==time; }
++
++    Plan<T> forecast(long time) {
++        cancelForecast();
++        aheadTime=time;
++        return ahead=new Plan<>(tickQueue);
++    }
++
++    void cancelForecast() {
++        if (ahead!=null) {
++            ahead.abandonChain();
++            ahead=null;
++        }
++    }
++
++    boolean useForecast(long time) {
++        Plan<T> candidate=ahead;
++        if (candidate==null) return false;
++        if (aheadTime!=time || !candidate.complete || candidate.due.isEmpty()) {
++            cancelForecast();
++            return false;
++        }
++        ahead=null;
++        plan=candidate;
++        return true;
++    }
++
++    boolean staged() { return plan!=null || ready!=null; }
++
++    static final class Plan<T> {
++        final PriorityQueue<ScheduledTick<T>> queue;
++        final ArrayDeque<ScheduledTick<T>> due;
++        volatile boolean abandoned;
++        volatile boolean complete;
++        volatile Plan<T> successor;
++        long scheduledTime;
++
++        void abandonChain() {
++            for (Plan<T> p=this;p!=null;p=p.successor) p.abandoned=true;
++        }
++
++        Plan(PriorityQueue<ScheduledTick<T>> source) {
++            queue = new PriorityQueue<>(source);
++            due = new ArrayDeque<>(Math.min(256, queue.size()));
++        }
++
++        // Each successor owns a fresh heap. Publication of a completed epoch
++        // transfers its heap to the owner, so never read it again afterwards.
++        void prepareWindow(long start) {
++            Plan<T> current=this;
++            long time=start;
++            int extra=4096;
++            for (int epoch=0;epoch<4;epoch++) {
++                current.scheduledTime=time;
++                while (!current.abandoned && !current.queue.isEmpty() && current.queue.peek().triggerTick()<=time)
++                    current.due.addLast(current.queue.remove());
++                if (current.abandoned) return;
++                Plan<T> next=null;
++                long nextTime=time;
++                if (epoch<3 && !current.queue.isEmpty() && current.queue.size()<=extra && time<Long.MAX_VALUE) {
++                    nextTime=current.queue.peek().triggerTick();
++                    if (nextTime==time+1) {
++                        next=new Plan<>(current.queue);
++                        extra-=current.queue.size();
++                        next.scheduledTime=nextTime;
++                        current.successor=next;
++                    }
++                }
++                current.complete=true;
++                if (next==null) return;
++                current=next;
++                time=nextTime;
++            }
++        }
++
++        void prepare(long now) {
++            while (!abandoned && !queue.isEmpty() && queue.peek().triggerTick() <= now) {
++                due.addLast(queue.remove());
++            }
++            if (!abandoned) complete = true;
++        }
++    }
++
++    // PriorityQueue iteration is not generally sorted. Prove strict order
++    // and that the entire queue is due before replacing heap extraction.
++    boolean copyDense(long now, ScheduledTick<T> first, ScheduledTick<T>[] slots) {
++        if (pendingTicks!=null || ready!=null || plan!=null || tickQueue.size()!=ticksPerPosition.size()) return false;
++        for (ScheduledTick<T> tick : tickQueue) {
++            if (tick.triggerTick()!=first.triggerTick() || tick.triggerTick()>now ||
++                tick.priority()!=first.priority() || tick.subTickOrder()<first.subTickOrder()) return false;
++            long offset=tick.subTickOrder()-first.subTickOrder();
++            if (offset<0 || offset>=slots.length || slots[(int)offset]!=null) return false;
++            slots[(int)offset]=tick;
++        }
++        return true;
++    }
++
++    void commitDense() {
++        cancelForecast();
++        tickQueue.clear();
++        ticksPerPosition.clear();
++        dirty=true;
++    }
++
++    boolean stageOrdered(long now) {
++        cancelForecast();
++        ScheduledTick<T> last=null;
++        for (ScheduledTick<T> tick : tickQueue) {
++            if (tick.triggerTick()>now || (last!=null && ScheduledTick.DRAIN_ORDER.compare(last,tick)>=0)) return false;
++            last=tick;
++        }
++        if (last==null) return false;
++        ready=new ArrayDeque<>(tickQueue);
++        tickQueue.clear();
++        return true;
++    }
++
++    Plan<T> snapshotPlan() {
++        return plan = new Plan<>(tickQueue);
++    }
++
++    private void takePlan() {
++        Plan<T> snapshot = plan;
++        if (snapshot == null) return;
++        plan = null;
++        if (snapshot.complete && !snapshot.due.isEmpty()) {
++            tickQueue = snapshot.queue;
++            ready = snapshot.due;
++            afterDrain=snapshot.successor;
++            LevelTicks.acceptedPlans.increment();
++        } else {
++            snapshot.abandoned = true;
++            LevelTicks.latePlans.increment();
++        }
++    }
++
++    public @Nullable ScheduledTick<T> peek() {
++        if (ready != null) return ready.getFirst();
++        return this.tickQueue.peek();
++    }
++
++    public @Nullable ScheduledTick<T> poll() {
++        cancelForecast();
++        takePlan();
++        ScheduledTick<T> result;
++        if (ready == null) {
++            result = this.tickQueue.poll();
++        } else {
++            result = ready.removeFirst();
++            if (ready.isEmpty()) {
++                ready=null;
++                // The preceding batch has now drained exactly as predicted.
++                // Any later live mutation cancels the rest of the chain.
++                if (afterDrain!=null) {
++                    ahead=afterDrain;
++                    aheadTime=afterDrain.scheduledTime;
++                    afterDrain=null;
++                    LevelTicks.chained.increment();
++                }
++            }
++        }
++        if (result != null) {
+             this.ticksPerPosition.remove(result); this.dirty = true; // Paper - rewrite chunk system
+-        }
+-
+-        return result;
+-    }
+-
+-    @Override
+-    public void schedule(final ScheduledTick<T> tick) {
+-        if (this.ticksPerPosition.add(tick)) {
++        }
++
++        return result;
++    }
++
++    @Override
++    public void schedule(final ScheduledTick<T> tick) {
++        if (this.ticksPerPosition.add(tick)) {
+             this.scheduleUnchecked(tick); this.dirty = true; // Paper - rewrite chunk system
+-        }
+-    }
+-
+-    private void scheduleUnchecked(final ScheduledTick<T> tick) {
+-        this.tickQueue.add(tick);
+-        if (this.onTickAdded != null) {
+-            this.onTickAdded.accept(this, tick);
+-        }
+-    }
+-
+-    @Override
+-    public boolean hasScheduledTick(final BlockPos pos, final T type) {
+-        return this.ticksPerPosition.contains(ScheduledTick.probe(type, pos));
+-    }
+-
+-    public void removeIf(final Predicate<ScheduledTick<T>> test) {
+-        Iterator<ScheduledTick<T>> iterator = this.tickQueue.iterator();
+-
+-        while (iterator.hasNext()) {
+-            ScheduledTick<T> tick = iterator.next();
+-            if (test.test(tick)) {
++        }
++    }
++
++    private void scheduleUnchecked(final ScheduledTick<T> tick) {
++        cancelForecast();
++        this.tickQueue.add(tick);
++        if (this.onTickAdded != null) {
++            this.onTickAdded.accept(this, tick);
++        }
++    }
++
++    @Override
++    public boolean hasScheduledTick(final BlockPos pos, final T type) {
++        return this.ticksPerPosition.contains(ScheduledTick.probe(type, pos));
++    }
++
++    public void removeIf(final Predicate<ScheduledTick<T>> test) {
++        cancelForecast();
++        Iterator<ScheduledTick<T>> iterator = this.tickQueue.iterator();
++
++        while (iterator.hasNext()) {
++            ScheduledTick<T> tick = iterator.next();
++            if (test.test(tick)) {
+                 iterator.remove(); this.dirty = true; // Paper - rewrite chunk system
+-                this.ticksPerPosition.remove(tick);
+-            }
+-        }
+-    }
+-
+-    public Stream<ScheduledTick<T>> getAll() {
+-        return this.tickQueue.stream();
+-    }
+-
+-    @Override
+-    public int count() {
+-        return this.tickQueue.size() + (this.pendingTicks != null ? this.pendingTicks.size() : 0);
+-    }
+-
+-    @Override
+-    public List<SavedTick<T>> pack(final long currentTick) {
++                this.ticksPerPosition.remove(tick);
++            }
++        }
++    }
++
++    public Stream<ScheduledTick<T>> getAll() {
++        return this.tickQueue.stream();
++    }
++
++    @Override
++    public int count() {
++        return this.tickQueue.size() + (this.pendingTicks != null ? this.pendingTicks.size() : 0);
++    }
++
++    @Override
++    public List<SavedTick<T>> pack(final long currentTick) {
+         this.lastSaved = currentTick; // Paper - rewrite chunk system
+-        List<SavedTick<T>> ticks = new ArrayList<>(this.tickQueue.size());
+-        if (this.pendingTicks != null) {
+-            ticks.addAll(this.pendingTicks);
+-        }
+-
+-        List<ScheduledTick<T>> sortedTicks = new ArrayList<>(this.tickQueue);
+-        sortedTicks.sort(SUB_TICK_ORDERING);
+-
+-        for (ScheduledTick<T> tick : sortedTicks) {
+-            ticks.add(tick.toSavedTick(currentTick));
+-        }
+-
+-        return ticks;
+-    }
+-
+-    public void unpack(final long currentTick) {
+-        if (this.pendingTicks != null) {
++        List<SavedTick<T>> ticks = new ArrayList<>(this.tickQueue.size());
++        if (this.pendingTicks != null) {
++            ticks.addAll(this.pendingTicks);
++        }
++
++        List<ScheduledTick<T>> sortedTicks = new ArrayList<>(this.tickQueue);
++        sortedTicks.sort(SUB_TICK_ORDERING);
++
++        for (ScheduledTick<T> tick : sortedTicks) {
++            ticks.add(tick.toSavedTick(currentTick));
++        }
++
++        return ticks;
++    }
++
++    public void unpack(final long currentTick) {
++        if (this.pendingTicks != null) {
+             this.lastSaved = currentTick; // Paper - rewrite chunk system
+-            int subTickBase = -this.pendingTicks.size();
+-
+-            for (SavedTick<T> pendingTick : this.pendingTicks) {
+-                this.scheduleUnchecked(pendingTick.unpack(currentTick, subTickBase++));
+-            }
+-        }
+-
+-        this.pendingTicks = null;
+-    }
+-}
++            int subTickBase = -this.pendingTicks.size();
++
++            for (SavedTick<T> pendingTick : this.pendingTicks) {
++                this.scheduleUnchecked(pendingTick.unpack(currentTick, subTickBase++));
++            }
++        }
++
++        this.pendingTicks = null;
++    }
++}
+diff --git a/net/minecraft/world/ticks/LevelTicks.java b/net/minecraft/world/ticks/LevelTicks.java
+index c67f64d..7d55093 100644
+--- a/net/minecraft/world/ticks/LevelTicks.java
++++ b/net/minecraft/world/ticks/LevelTicks.java
+@@ -1,286 +1,487 @@
+-package net.minecraft.world.ticks;
+-
+-import it.unimi.dsi.fastutil.longs.Long2LongMap;
+-import it.unimi.dsi.fastutil.longs.Long2LongMaps;
+-import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+-import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+-import it.unimi.dsi.fastutil.longs.Long2LongMap.Entry;
+-import it.unimi.dsi.fastutil.objects.ObjectIterator;
+-import it.unimi.dsi.fastutil.objects.ObjectOpenCustomHashSet;
+-import java.util.ArrayDeque;
+-import java.util.ArrayList;
+-import java.util.Comparator;
+-import java.util.List;
+-import java.util.LongSummaryStatistics;
+-import java.util.PriorityQueue;
+-import java.util.Queue;
+-import java.util.Set;
+-import java.util.function.BiConsumer;
+-import java.util.function.LongPredicate;
+-import java.util.function.Predicate;
+-import net.minecraft.core.BlockPos;
+-import net.minecraft.core.SectionPos;
+-import net.minecraft.core.Vec3i;
+-import net.minecraft.util.DevUtil;
+-import net.minecraft.util.Util;
+-import net.minecraft.util.profiling.Profiler;
+-import net.minecraft.util.profiling.ProfilerFiller;
+-import net.minecraft.world.level.ChunkPos;
+-import net.minecraft.world.level.levelgen.structure.BoundingBox;
+-
+-public class LevelTicks<T> implements LevelTickAccess<T> {
+-    private static final Comparator<LevelChunkTicks<?>> CONTAINER_DRAIN_ORDER = (o1, o2) -> ScheduledTick.INTRA_TICK_DRAIN_ORDER.compare(o1.peek(), o2.peek());
+-    private final LongPredicate tickCheck;
+-    private final Long2ObjectMap<LevelChunkTicks<T>> allContainers = new Long2ObjectOpenHashMap<>();
+-    private final Long2LongMap nextTickForContainer = Util.make(new Long2LongOpenHashMap(), m -> m.defaultReturnValue(Long.MAX_VALUE));
+-    private final Queue<LevelChunkTicks<T>> containersToTick = new PriorityQueue<>(CONTAINER_DRAIN_ORDER);
+-    private final Queue<ScheduledTick<T>> toRunThisTick = new ArrayDeque<>();
+-    private final List<ScheduledTick<T>> alreadyRunThisTick = new ArrayList<>();
+-    private final Set<ScheduledTick<?>> toRunThisTickSet = new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
+-    private final BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> chunkScheduleUpdater = (container, newTick) -> {
+-        if (newTick.equals(container.peek())) {
+-            this.updateContainerScheduling(newTick);
+-        }
+-    };
+-
+-    public LevelTicks(final LongPredicate tickCheck) {
+-        this.tickCheck = tickCheck;
+-    }
+-
+-    public void addContainer(final ChunkPos pos, final LevelChunkTicks<T> container) {
+-        long posKey = pos.pack();
+-        this.allContainers.put(posKey, container);
+-        ScheduledTick<T> nextTick = container.peek();
+-        if (nextTick != null) {
+-            this.nextTickForContainer.put(posKey, nextTick.triggerTick());
+-        }
+-
+-        container.setOnTickAdded(this.chunkScheduleUpdater);
+-    }
+-
+-    public void removeContainer(final ChunkPos pos) {
+-        long chunkKey = pos.pack();
+-        LevelChunkTicks<T> removedContainer = this.allContainers.remove(chunkKey);
+-        this.nextTickForContainer.remove(chunkKey);
+-        if (removedContainer != null) {
+-            removedContainer.setOnTickAdded(null);
+-        }
+-    }
+-
+-    @Override
+-    public void schedule(final ScheduledTick<T> tick) {
+-        long chunkKey = ChunkPos.pack(tick.pos());
+-        LevelChunkTicks<T> tickContainer = this.allContainers.get(chunkKey);
+-        if (tickContainer == null) {
+-            DevUtil.logAndPauseIfInIde("Trying to schedule tick in not loaded position " + tick.pos());
+-        } else {
+-            tickContainer.schedule(tick);
+-        }
+-    }
+-
+-    public void tick(final long currentTick, final int maxTicksToProcess, final BiConsumer<BlockPos, T> output) {
+-        ProfilerFiller profiler = Profiler.get();
+-        profiler.push("collect");
+-        this.collectTicks(currentTick, maxTicksToProcess, profiler);
+-        profiler.popPush("run");
+-        profiler.incrementCounter("ticksToRun", this.toRunThisTick.size());
+-        this.runCollectedTicks(output);
+-        profiler.popPush("cleanup");
+-        this.cleanupAfterTick();
+-        profiler.pop();
+-    }
+-
+-    private void collectTicks(final long currentTick, final int maxTicksToProcess, final ProfilerFiller profiler) {
+-        this.sortContainersToTick(currentTick);
+-        profiler.incrementCounter("containersToTick", this.containersToTick.size());
+-        this.drainContainers(currentTick, maxTicksToProcess);
+-        this.rescheduleLeftoverContainers();
+-    }
+-
+-    private void sortContainersToTick(final long currentTick) {
+-        ObjectIterator<Entry> it = Long2LongMaps.fastIterator(this.nextTickForContainer);
+-
+-        while (it.hasNext()) {
+-            Entry entry = it.next();
+-            long chunkPos = entry.getLongKey();
+-            long nextTick = entry.getLongValue();
+-            if (nextTick <= currentTick) {
+-                LevelChunkTicks<T> candidateContainer = this.allContainers.get(chunkPos);
+-                if (candidateContainer == null) {
+-                    it.remove();
+-                } else {
+-                    ScheduledTick<T> scheduledTick = candidateContainer.peek();
+-                    if (scheduledTick == null) {
+-                        it.remove();
+-                    } else if (scheduledTick.triggerTick() > currentTick) {
+-                        entry.setValue(scheduledTick.triggerTick());
+-                    } else if (this.tickCheck.test(chunkPos)) {
+-                        it.remove();
+-                        this.containersToTick.add(candidateContainer);
+-                    }
+-                }
+-            }
+-        }
+-    }
+-
+-    private void drainContainers(final long currentTick, final int maxTicksToProcess) {
+-        LevelChunkTicks<T> topContainer;
+-        while (this.canScheduleMoreTicks(maxTicksToProcess) && (topContainer = this.containersToTick.poll()) != null) {
+-            ScheduledTick<T> tick = topContainer.poll();
+-            this.scheduleForThisTick(tick);
+-            this.drainFromCurrentContainer(this.containersToTick, topContainer, currentTick, maxTicksToProcess);
+-            ScheduledTick<T> nextTick = topContainer.peek();
+-            if (nextTick != null) {
+-                if (nextTick.triggerTick() <= currentTick && this.canScheduleMoreTicks(maxTicksToProcess)) {
+-                    this.containersToTick.add(topContainer);
+-                } else {
+-                    this.updateContainerScheduling(nextTick);
+-                }
+-            }
+-        }
+-    }
+-
+-    private void rescheduleLeftoverContainers() {
+-        for (LevelChunkTicks<T> container : this.containersToTick) {
+-            this.updateContainerScheduling(container.peek());
+-        }
+-    }
+-
+-    private void updateContainerScheduling(final ScheduledTick<T> nextTick) {
+-        this.nextTickForContainer.put(ChunkPos.pack(nextTick.pos()), nextTick.triggerTick());
+-    }
+-
+-    private void drainFromCurrentContainer(
+-        final Queue<LevelChunkTicks<T>> containersToTick, final LevelChunkTicks<T> currentContainer, final long currentTick, final int maxTicksToProcess
+-    ) {
+-        if (this.canScheduleMoreTicks(maxTicksToProcess)) {
+-            LevelChunkTicks<T> nextBestContainer = containersToTick.peek();
+-            ScheduledTick<T> nextFromNextContainer = nextBestContainer != null ? nextBestContainer.peek() : null;
+-
+-            while (this.canScheduleMoreTicks(maxTicksToProcess)) {
+-                ScheduledTick<T> nextFromCurrentContainer = currentContainer.peek();
+-                if (nextFromCurrentContainer == null
+-                    || nextFromCurrentContainer.triggerTick() > currentTick
+-                    || nextFromNextContainer != null && ScheduledTick.INTRA_TICK_DRAIN_ORDER.compare(nextFromCurrentContainer, nextFromNextContainer) > 0) {
+-                    break;
+-                }
+-
+-                currentContainer.poll();
+-                this.scheduleForThisTick(nextFromCurrentContainer);
+-            }
+-        }
+-    }
+-
+-    private void scheduleForThisTick(final ScheduledTick<T> tick) {
+-        this.toRunThisTick.add(tick);
+-    }
+-
+-    private boolean canScheduleMoreTicks(final int maxTicksToProcess) {
+-        return this.toRunThisTick.size() < maxTicksToProcess;
+-    }
+-
+-    private void runCollectedTicks(final BiConsumer<BlockPos, T> output) {
+-        while (!this.toRunThisTick.isEmpty()) {
+-            ScheduledTick<T> entry = this.toRunThisTick.poll();
+-            if (!this.toRunThisTickSet.isEmpty()) {
+-                this.toRunThisTickSet.remove(entry);
+-            }
+-
+-            this.alreadyRunThisTick.add(entry);
+-            output.accept(entry.pos(), entry.type());
+-        }
+-    }
+-
+-    private void cleanupAfterTick() {
+-        this.toRunThisTick.clear();
+-        this.containersToTick.clear();
+-        this.alreadyRunThisTick.clear();
+-        this.toRunThisTickSet.clear();
+-    }
+-
+-    @Override
+-    public boolean hasScheduledTick(final BlockPos pos, final T block) {
+-        LevelChunkTicks<T> tickContainer = this.allContainers.get(ChunkPos.pack(pos));
+-        return tickContainer != null && tickContainer.hasScheduledTick(pos, block);
+-    }
+-
+-    @Override
+-    public boolean willTickThisTick(final BlockPos pos, final T type) {
+-        this.calculateTickSetIfNeeded();
+-        return this.toRunThisTickSet.contains(ScheduledTick.probe(type, pos));
+-    }
+-
+-    private void calculateTickSetIfNeeded() {
+-        if (this.toRunThisTickSet.isEmpty() && !this.toRunThisTick.isEmpty()) {
+-            this.toRunThisTickSet.addAll(this.toRunThisTick);
+-        }
+-    }
+-
+-    private void forContainersInArea(final BoundingBox bb, final LevelTicks.PosAndContainerConsumer<T> ouput) {
+-        int xMin = SectionPos.posToSectionCoord(bb.minX());
+-        int zMin = SectionPos.posToSectionCoord(bb.minZ());
+-        int xMax = SectionPos.posToSectionCoord(bb.maxX());
+-        int zMax = SectionPos.posToSectionCoord(bb.maxZ());
+-
+-        for (int x = xMin; x <= xMax; x++) {
+-            for (int z = zMin; z <= zMax; z++) {
+-                long containerPos = ChunkPos.pack(x, z);
+-                LevelChunkTicks<T> container = this.allContainers.get(containerPos);
+-                if (container != null) {
+-                    ouput.accept(containerPos, container);
+-                }
+-            }
+-        }
+-    }
+-
+-    public void clearArea(final BoundingBox area) {
+-        Predicate<ScheduledTick<T>> tickInsideBB = t -> area.isInside(t.pos());
+-        this.forContainersInArea(area, (pos, container) -> {
+-            ScheduledTick<T> previousTop = container.peek();
+-            container.removeIf(tickInsideBB);
+-            ScheduledTick<T> newTop = container.peek();
+-            if (newTop != previousTop) {
+-                if (newTop != null) {
+-                    this.updateContainerScheduling(newTop);
+-                } else {
+-                    this.nextTickForContainer.remove(pos);
+-                }
+-            }
+-        });
+-        this.alreadyRunThisTick.removeIf(tickInsideBB);
+-        this.toRunThisTick.removeIf(tickInsideBB);
+-    }
+-
+-    public void copyArea(final BoundingBox area, final Vec3i offset) {
+-        this.copyAreaFrom(this, area, offset);
+-    }
+-
+-    public void copyAreaFrom(final LevelTicks<T> source, final BoundingBox area, final Vec3i offset) {
+-        List<ScheduledTick<T>> ticksToAdd = new ArrayList<>();
+-        Predicate<ScheduledTick<T>> tickInsideBB = t -> area.isInside(t.pos());
+-        source.alreadyRunThisTick.stream().filter(tickInsideBB).forEach(ticksToAdd::add);
+-        source.toRunThisTick.stream().filter(tickInsideBB).forEach(ticksToAdd::add);
+-        source.forContainersInArea(area, (pos, container) -> container.getAll().filter(tickInsideBB).forEach(ticksToAdd::add));
+-        LongSummaryStatistics info = ticksToAdd.stream().mapToLong(ScheduledTick::subTickOrder).summaryStatistics();
+-        long minSubTick = info.getMin();
+-        long maxSubTick = info.getMax();
+-        ticksToAdd.forEach(
+-            tick -> this.schedule(
+-                new ScheduledTick<>(
+-                    tick.type(), tick.pos().offset(offset), tick.triggerTick(), tick.priority(), tick.subTickOrder() - minSubTick + maxSubTick + 1L
+-                )
+-            )
+-        );
+-    }
+-
+-    @Override
+-    public int count() {
+-        return this.allContainers.values().stream().mapToInt(TickAccess::count).sum();
+-    }
+-
+-    @FunctionalInterface
+-    private interface PosAndContainerConsumer<T> {
+-        void accept(long pos, LevelChunkTicks<T> container);
+-    }
+-}
++package net.minecraft.world.ticks;
++
++import it.unimi.dsi.fastutil.longs.Long2LongMap;
++import it.unimi.dsi.fastutil.longs.Long2LongMaps;
++import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
++import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
++import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
++import it.unimi.dsi.fastutil.longs.Long2LongMap.Entry;
++import it.unimi.dsi.fastutil.objects.ObjectIterator;
++import it.unimi.dsi.fastutil.objects.ObjectOpenCustomHashSet;
++import java.util.ArrayDeque;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.List;
++import java.util.LongSummaryStatistics;
++import java.util.PriorityQueue;
++import java.util.Queue;
++import java.util.Set;
++import java.util.function.BiConsumer;
++import java.util.function.LongPredicate;
++import java.util.function.Predicate;
++import net.minecraft.core.BlockPos;
++import net.minecraft.core.SectionPos;
++import net.minecraft.core.Vec3i;
++import net.minecraft.util.DevUtil;
++import net.minecraft.util.Util;
++import net.minecraft.util.profiling.Profiler;
++import net.minecraft.util.profiling.ProfilerFiller;
++import net.minecraft.world.level.ChunkPos;
++import net.minecraft.world.level.levelgen.structure.BoundingBox;
++
++public class LevelTicks<T> implements LevelTickAccess<T> {
++    private static final Comparator<LevelChunkTicks<?>> CONTAINER_DRAIN_ORDER = (o1, o2) -> ScheduledTick.INTRA_TICK_DRAIN_ORDER.compare(o1.peek(), o2.peek());
++    private final LongPredicate tickCheck;
++    // Lower bound, not a second scheduling queue. Removing an entry may
++    // cause an extra scan but must never delay a tick.
++    private long earliestDue=Long.MAX_VALUE;
++    private static final java.util.concurrent.atomic.LongAdder idleScans=new java.util.concurrent.atomic.LongAdder();
++    private void indexNext(long key,long time) {
++        nextTickForContainer.put(key,time);
++        earliestDue=Math.min(earliestDue,time);
++    }
++    private final Long2ObjectMap<LevelChunkTicks<T>> allContainers = new Long2ObjectOpenHashMap<>();
++    private final Long2LongMap nextTickForContainer = Util.make(new Long2LongOpenHashMap(), m -> m.defaultReturnValue(Long.MAX_VALUE));
++    private final Queue<LevelChunkTicks<T>> containersToTick = new PriorityQueue<>(CONTAINER_DRAIN_ORDER);
++    private final Queue<ScheduledTick<T>> toRunThisTick = new ArrayDeque<>();
++    private final List<ScheduledTick<T>> alreadyRunThisTick = new ArrayList<>();
++    private final Set<ScheduledTick<?>> toRunThisTickSet = new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
++    private final BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> chunkScheduleUpdater = (container, newTick) -> {
++        if (newTick.equals(container.peek())) {
++            this.updateContainerScheduling(newTick);
++        }
++    };
++
++    public LevelTicks(final LongPredicate tickCheck) {
++        this.tickCheck = tickCheck;
++    }
++
++    public void addContainer(final ChunkPos pos, final LevelChunkTicks<T> container) {
++        long posKey = pos.pack();
++        this.allContainers.put(posKey, container);
++        ScheduledTick<T> nextTick = container.peek();
++        if (nextTick != null) {
++            indexNext(posKey,nextTick.triggerTick());
++        }
++
++        container.setOnTickAdded(this.chunkScheduleUpdater);
++    }
++
++    public void removeContainer(final ChunkPos pos) {
++        long chunkKey = pos.pack();
++        LevelChunkTicks<T> removedContainer = this.allContainers.remove(chunkKey);
++        this.nextTickForContainer.remove(chunkKey);
++        if (removedContainer != null) {
++            removedContainer.cancelForecast();
++            removedContainer.setOnTickAdded(null);
++        }
++    }
++
++    @Override
++    public void schedule(final ScheduledTick<T> tick) {
++        long chunkKey = ChunkPos.pack(tick.pos());
++        LevelChunkTicks<T> tickContainer = this.allContainers.get(chunkKey);
++        if (tickContainer == null) {
++            DevUtil.logAndPauseIfInIde("Trying to schedule tick in not loaded position " + tick.pos());
++        } else {
++            tickContainer.schedule(tick);
++        }
++    }
++
++    public void tick(final long currentTick, final int maxTicksToProcess, final BiConsumer<BlockPos, T> output) {
++        ProfilerFiller profiler = Profiler.get();
++        profiler.push("collect");
++        this.collectTicks(currentTick, maxTicksToProcess, profiler);
++        profiler.popPush("run");
++        profiler.incrementCounter("ticksToRun", this.toRunThisTick.size());
++        this.runCollectedTicks(output);
++        profiler.popPush("cleanup");
++        this.cleanupAfterTick();
++        profiler.pop();
++    }
++
++    private void collectTicks(final long currentTick, final int maxTicksToProcess, final ProfilerFiller profiler) {
++        this.sortContainersToTick(currentTick);
++        profiler.incrementCounter("containersToTick", this.containersToTick.size());
++        prepareRegions(currentTick, maxTicksToProcess);
++        this.drainContainers(currentTick, maxTicksToProcess);
++        this.rescheduleLeftoverContainers();
++    }
++
++    private static final int REGION_THREADS = Math.clamp(Integer.getInteger("rift.regionThreads",
++        Runtime.getRuntime().availableProcessors() / 4), 0, 8);
++    private static final java.util.concurrent.ForkJoinPool REGIONS = REGION_THREADS < 2 ? null :
++        new java.util.concurrent.ForkJoinPool(REGION_THREADS, pool -> {
++            var thread = java.util.concurrent.ForkJoinPool.defaultForkJoinWorkerThreadFactory.newThread(pool);
++            thread.setName("RiftCore region " + thread.threadId());
++            return thread;
++        }, null, false);
++
++    private static final int MIN_REGION_TICKS = Math.max(4096, Integer.getInteger("rift.regionThreshold", 16384));
++    private int regionCooldown;
++    static final java.util.concurrent.atomic.LongAdder chained=new java.util.concurrent.atomic.LongAdder();
++    private static final java.util.concurrent.atomic.LongAdder aheadSent=new java.util.concurrent.atomic.LongAdder();
++    private static final java.util.concurrent.atomic.LongAdder aheadUsed=new java.util.concurrent.atomic.LongAdder();
++    private static final boolean LOOKAHEAD=!Boolean.getBoolean("rift.noLookahead");
++    // Distribute independent snapshot jobs by 32x32 chunk region. Limit only
++    // speculative copies, never the number of game events that may execute.
++    private void submitForecasts(long time, Long2ObjectMap<List<LevelChunkTicks.Plan<T>>> regions) {
++        for (var batch:regions.values()) {
++            aheadSent.add(batch.size());
++            REGIONS.execute(()->{
++                for (var snapshot:batch) snapshot.prepareWindow(time);
++            });
++        }
++    }
++    static final java.util.concurrent.atomic.LongAdder acceptedPlans=new java.util.concurrent.atomic.LongAdder();
++    static final java.util.concurrent.atomic.LongAdder latePlans=new java.util.concurrent.atomic.LongAdder();
++    private static final java.util.concurrent.atomic.LongAdder denseTicks=new java.util.concurrent.atomic.LongAdder();
++    private static final java.util.concurrent.atomic.LongAdder orderedQueues=new java.util.concurrent.atomic.LongAdder();
++    public static String riftStats() {
++        return "queues workerAccepted="+acceptedPlans.sum()+" late="+latePlans.sum()
++            +" ordered="+orderedQueues.sum()+" denseTicks="+denseTicks.sum()
++            +" aheadSent="+aheadSent.sum()+" aheadUsed="+aheadUsed.sum()+" chained="+chained.sum()+" skippedScans="+idleScans.sum();
++    }
++
++    // Exact direct merge only for one due time, one priority and unique contiguous
++    // sub-tick numbers. All containers are checked before touching any live state.
++    // Tick-thread scratch only. Release every reference even on a failed
++    // eligibility check. Exact sizes preserve the bounds used by copyDense.
++    private ScheduledTick<T>[] denseBuffer;
++    @SuppressWarnings("unchecked")
++    private boolean drainDense(long now,int total) {
++        if (total>65536) return false;
++        var first=containersToTick.peek().peek();
++        if (denseBuffer==null || denseBuffer.length!=total)
++            denseBuffer=(ScheduledTick<T>[])new ScheduledTick<?>[total];
++        var slots=denseBuffer;
++        try {
++            for (var c:containersToTick) if (!c.copyDense(now,first,slots)) return false;
++            for (var c:containersToTick) c.commitDense();
++            containersToTick.clear();
++            for (var tick:slots) toRunThisTick.add(tick);
++            denseTicks.add(total);
++            return true;
++        } finally {
++            java.util.Arrays.fill(slots,null);
++        }
++    }
++
++    private void prepareRegions(long now, int limit) {
++        if (regionCooldown > 0) { --regionCooldown; return; }
++        if (REGIONS == null || containersToTick.isEmpty() || !toRunThisTick.isEmpty()) return;
++        if (containersToTick.size()==1) {
++            var only=containersToTick.peek();
++            if (LOOKAHEAD && only.count()<=limit && only.useForecast(now)) aheadUsed.increment();
++            return;
++        }
++        // Never stage more than the global budget. Every staged tick must drain before callbacks.
++        long total = 0;
++        for (var c : containersToTick) {
++            total += c.count();
++            if (total > limit) return;
++        }
++        if (total>=4096 && drainDense(now,(int)total)) return;
++        // Adoption is safe only once the entire candidate set fits the
++        // global limit: no private ready queue may survive into callbacks.
++        if (LOOKAHEAD) for (var c:containersToTick) {
++            if (c.useForecast(now)) aheadUsed.increment();
++        }
++        if (total < MIN_REGION_TICKS) return;
++        var groups = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<LevelChunkTicks<T>>>();
++        for (var c : containersToTick) {
++            var pos = c.peek().pos();
++            long region = ChunkPos.pack(pos.getX() >> 9, pos.getZ() >> 9);
++            groups.computeIfAbsent(region, key -> new ArrayList<>()).add(c);
++        }
++        if (groups.size() < 2) return;
++        // No live container is handed to the pool. Snapshot only dense queues
++        // and only if the previous batch has drained. The global budget above
++        // guarantees every staged container is polled in this collection pass.
++        if (REGIONS.getQueuedSubmissionCount() != 0 || REGIONS.getActiveThreadCount() >= REGION_THREADS) return;
++        long begin = System.nanoTime();
++        var batches = new ArrayList<>(groups.values());
++        var weights = new java.util.IdentityHashMap<List<LevelChunkTicks<T>>, Integer>();
++        for (var batch : batches) {
++            int weight = 0;
++            for (var container : batch) weight += container.count();
++            weights.put(batch, weight);
++        }
++        batches.sort((a, b) -> Integer.compare(weights.get(b), weights.get(a)));
++        var first = containersToTick.peek();
++        for (var batch : batches) {
++            var plans = new ArrayList<LevelChunkTicks.Plan<T>>();
++            for (var c : batch) {
++                if (c.count()<128 || c.staged()) continue;
++                if (c.stageOrdered(now)) orderedQueues.increment();
++                else if (c!=first) plans.add(c.snapshotPlan());
++            }
++            if (!plans.isEmpty()) REGIONS.execute(() -> {
++                for (var plan : plans) plan.prepare(now);
++            });
++            if (System.nanoTime() - begin > 1_000_000L) {
++                regionCooldown = 100;
++                break;
++            }
++        }
++    }
++
++    private void sortContainersToTick(final long currentTick) {
++        long horizon=LOOKAHEAD && REGIONS!=null && currentTick<Long.MAX_VALUE ? currentTick+1 : currentTick;
++        if (nextTickForContainer.isEmpty() || earliestDue>horizon) {
++            idleScans.increment();
++            return;
++        }
++        earliestDue=Long.MAX_VALUE;
++        int copyBudget=LOOKAHEAD && REGIONS!=null && regionCooldown==0 && currentTick!=Long.MAX_VALUE
++            && REGIONS.getQueuedSubmissionCount()==0 && REGIONS.getActiveThreadCount()<REGION_THREADS ? 16384 : 0;
++        Long2ObjectMap<List<LevelChunkTicks.Plan<T>>> next=null;
++        ObjectIterator<Entry> it = Long2LongMaps.fastIterator(this.nextTickForContainer);
++
++        while (it.hasNext()) {
++            Entry entry = it.next();
++            long chunkPos = entry.getLongKey();
++            long nextTick = entry.getLongValue();
++            if (nextTick>currentTick) earliestDue=Math.min(earliestDue,nextTick);
++            if (copyBudget>=256 && nextTick==currentTick+1) {
++                var chunk=allContainers.get(chunkPos);
++                if (chunk!=null && !chunk.hasForecast(nextTick) && chunk.count()>=256 && chunk.count()<=copyBudget && chunk.peek()!=null
++                    && chunk.peek().triggerTick()==nextTick) {
++                    if (next==null) next=new Long2ObjectOpenHashMap<>();
++                    var pos=chunk.peek().pos();
++                    long region=ChunkPos.pack(pos.getX()>>9,pos.getZ()>>9);
++                    next.computeIfAbsent(region,key->new ArrayList<>()).add(chunk.forecast(nextTick));
++                    copyBudget-=chunk.count();
++                }
++            }
++            if (nextTick <= currentTick) {
++                LevelChunkTicks<T> candidateContainer = this.allContainers.get(chunkPos);
++                if (candidateContainer == null) {
++                    it.remove();
++                } else {
++                    ScheduledTick<T> scheduledTick = candidateContainer.peek();
++                    if (scheduledTick == null) {
++                        it.remove();
++                    } else if (scheduledTick.triggerTick() > currentTick) {
++                        entry.setValue(scheduledTick.triggerTick());
++                        earliestDue=Math.min(earliestDue,scheduledTick.triggerTick());
++                    } else if (this.tickCheck.test(chunkPos)) {
++                        it.remove();
++                        this.containersToTick.add(candidateContainer);
++                    } else {
++                        earliestDue=Math.min(earliestDue,nextTick);
++                        candidateContainer.cancelForecast();
++                    }
++                }
++            }
++        }
++        if (next!=null) submitForecasts(currentTick+1,next);
++    }
++
++    private void drainContainers(final long currentTick, final int maxTicksToProcess) {
++        LevelChunkTicks<T> topContainer;
++        while (this.canScheduleMoreTicks(maxTicksToProcess) && (topContainer = this.containersToTick.poll()) != null) {
++            ScheduledTick<T> tick = topContainer.poll();
++            this.scheduleForThisTick(tick);
++            this.drainFromCurrentContainer(this.containersToTick, topContainer, currentTick, maxTicksToProcess);
++            ScheduledTick<T> nextTick = topContainer.peek();
++            if (nextTick != null) {
++                if (nextTick.triggerTick() <= currentTick && this.canScheduleMoreTicks(maxTicksToProcess)) {
++                    this.containersToTick.add(topContainer);
++                } else {
++                    this.updateContainerScheduling(nextTick);
++                }
++            }
++        }
++    }
++
++    private void rescheduleLeftoverContainers() {
++        for (LevelChunkTicks<T> container : this.containersToTick) {
++            this.updateContainerScheduling(container.peek());
++        }
++    }
++
++    private void updateContainerScheduling(final ScheduledTick<T> nextTick) {
++        indexNext(ChunkPos.pack(nextTick.pos()),nextTick.triggerTick());
++    }
++
++    private void drainFromCurrentContainer(
++        final Queue<LevelChunkTicks<T>> containersToTick, final LevelChunkTicks<T> currentContainer, final long currentTick, final int maxTicksToProcess
++    ) {
++        if (this.canScheduleMoreTicks(maxTicksToProcess)) {
++            LevelChunkTicks<T> nextBestContainer = containersToTick.peek();
++            ScheduledTick<T> nextFromNextContainer = nextBestContainer != null ? nextBestContainer.peek() : null;
++
++            while (this.canScheduleMoreTicks(maxTicksToProcess)) {
++                ScheduledTick<T> nextFromCurrentContainer = currentContainer.peek();
++                if (nextFromCurrentContainer == null
++                    || nextFromCurrentContainer.triggerTick() > currentTick
++                    || nextFromNextContainer != null && ScheduledTick.INTRA_TICK_DRAIN_ORDER.compare(nextFromCurrentContainer, nextFromNextContainer) > 0) {
++                    break;
++                }
++
++                currentContainer.poll();
++                this.scheduleForThisTick(nextFromCurrentContainer);
++            }
++        }
++    }
++
++    private void scheduleForThisTick(final ScheduledTick<T> tick) {
++        this.toRunThisTick.add(tick);
++    }
++
++    private boolean canScheduleMoreTicks(final int maxTicksToProcess) {
++        return this.toRunThisTick.size() < maxTicksToProcess;
++    }
++
++    // One recorder per LevelTicks instance, scoped to a single world and queue.
++    // Called on the world owner only. Workers never touch this map.
++    private final Long2ObjectMap<long[]> regionCost = new Long2ObjectOpenHashMap<>();
++    private static final String[] PHASES={"scheduled","AI","hopper","explosion","collision","POI"};
++    private long captureStart;
++    public void riftCapture() {
++        regionCost.clear();
++        captureStart=System.nanoTime();
++    }
++    public long riftBegin() {
++        if (captureStart==0 || !org.bukkit.Bukkit.isPrimaryThread()) return 0;
++        long now=System.nanoTime();
++        if (now-captureStart>=30_000_000_000L) { captureStart=0; return 0; }
++        return now;
++    }
++    public void riftRecord(long start,BlockPos pos,int phase) {
++        if (start==0 || captureStart==0 || start<captureStart) return;
++        long elapsed=System.nanoTime()-start;
++        long key=ChunkPos.pack(pos.getX()>>9,pos.getZ()>>9);
++        long[] row=regionCost.computeIfAbsent(key,k->new long[PHASES.length*3]);
++        int i=phase*3;
++        row[i]+=elapsed;
++        row[i+1]++;
++        row[i+2]=Math.max(row[i+2],elapsed);
++    }
++    public List<String> riftRegions(int page) {
++        record Sample(long key,int phase,long nanos,long count,long peak) {}
++        var rows=new ArrayList<Sample>();
++        for (var entry:regionCost.long2ObjectEntrySet()) {
++            long[] a=entry.getValue();
++            for(int i=0;i<a.length;i+=3) if(a[i+1]>0)
++                rows.add(new Sample(entry.getLongKey(),i/3,a[i],a[i+1],a[i+2]));
++        }
++        rows.sort(Comparator.comparingLong(Sample::nanos).reversed().thenComparingLong(Sample::key).thenComparingInt(Sample::phase));
++        var out=new ArrayList<String>();
++        if(rows.isEmpty())return out;
++        out.add("["+page+"/"+((rows.size()+4)/5)+"]");
++        for (long n=(page-1L)*5;n<rows.size() && n<page*5L;n++) {
++            Sample r=rows.get((int)n);
++            out.add(String.format(java.util.Locale.ROOT,"[%d, %d] %s  %.2f ms  ×%d  max %.2f ms",
++                (int)r.key,(int)(r.key>>32),PHASES[r.phase],r.nanos/1e6,r.count,r.peak/1e6));
++        }
++        return out;
++    }
++
++    private void runCollectedTicks(final BiConsumer<BlockPos, T> output) {
++        while (!this.toRunThisTick.isEmpty()) {
++            ScheduledTick<T> entry = this.toRunThisTick.poll();
++            if (!this.toRunThisTickSet.isEmpty()) {
++                this.toRunThisTickSet.remove(entry);
++            }
++
++            this.alreadyRunThisTick.add(entry);
++            long start=riftBegin();
++            output.accept(entry.pos(), entry.type());
++            if(start!=0)riftRecord(start,entry.pos(),0);
++        }
++    }
++
++    private void cleanupAfterTick() {
++        this.toRunThisTick.clear();
++        this.containersToTick.clear();
++        this.alreadyRunThisTick.clear();
++        this.toRunThisTickSet.clear();
++    }
++
++    @Override
++    public boolean hasScheduledTick(final BlockPos pos, final T block) {
++        LevelChunkTicks<T> tickContainer = this.allContainers.get(ChunkPos.pack(pos));
++        return tickContainer != null && tickContainer.hasScheduledTick(pos, block);
++    }
++
++    @Override
++    public boolean willTickThisTick(final BlockPos pos, final T type) {
++        this.calculateTickSetIfNeeded();
++        return this.toRunThisTickSet.contains(ScheduledTick.probe(type, pos));
++    }
++
++    private void calculateTickSetIfNeeded() {
++        if (this.toRunThisTickSet.isEmpty() && !this.toRunThisTick.isEmpty()) {
++            this.toRunThisTickSet.addAll(this.toRunThisTick);
++        }
++    }
++
++    private void forContainersInArea(final BoundingBox bb, final LevelTicks.PosAndContainerConsumer<T> ouput) {
++        int xMin = SectionPos.posToSectionCoord(bb.minX());
++        int zMin = SectionPos.posToSectionCoord(bb.minZ());
++        int xMax = SectionPos.posToSectionCoord(bb.maxX());
++        int zMax = SectionPos.posToSectionCoord(bb.maxZ());
++
++        for (int x = xMin; x <= xMax; x++) {
++            for (int z = zMin; z <= zMax; z++) {
++                long containerPos = ChunkPos.pack(x, z);
++                LevelChunkTicks<T> container = this.allContainers.get(containerPos);
++                if (container != null) {
++                    ouput.accept(containerPos, container);
++                }
++            }
++        }
++    }
++
++    public void clearArea(final BoundingBox area) {
++        Predicate<ScheduledTick<T>> tickInsideBB = t -> area.isInside(t.pos());
++        this.forContainersInArea(area, (pos, container) -> {
++            ScheduledTick<T> previousTop = container.peek();
++            container.removeIf(tickInsideBB);
++            ScheduledTick<T> newTop = container.peek();
++            if (newTop != previousTop) {
++                if (newTop != null) {
++                    this.updateContainerScheduling(newTop);
++                } else {
++                    this.nextTickForContainer.remove(pos);
++                }
++            }
++        });
++        this.alreadyRunThisTick.removeIf(tickInsideBB);
++        this.toRunThisTick.removeIf(tickInsideBB);
++    }
++
++    public void copyArea(final BoundingBox area, final Vec3i offset) {
++        this.copyAreaFrom(this, area, offset);
++    }
++
++    public void copyAreaFrom(final LevelTicks<T> source, final BoundingBox area, final Vec3i offset) {
++        List<ScheduledTick<T>> ticksToAdd = new ArrayList<>();
++        Predicate<ScheduledTick<T>> tickInsideBB = t -> area.isInside(t.pos());
++        source.alreadyRunThisTick.stream().filter(tickInsideBB).forEach(ticksToAdd::add);
++        source.toRunThisTick.stream().filter(tickInsideBB).forEach(ticksToAdd::add);
++        source.forContainersInArea(area, (pos, container) -> container.getAll().filter(tickInsideBB).forEach(ticksToAdd::add));
++        LongSummaryStatistics info = ticksToAdd.stream().mapToLong(ScheduledTick::subTickOrder).summaryStatistics();
++        long minSubTick = info.getMin();
++        long maxSubTick = info.getMax();
++        ticksToAdd.forEach(
++            tick -> this.schedule(
++                new ScheduledTick<>(
++                    tick.type(), tick.pos().offset(offset), tick.triggerTick(), tick.priority(), tick.subTickOrder() - minSubTick + maxSubTick + 1L
++                )
++            )
++        );
++    }
++
++    @Override
++    public int count() {
++        return this.allContainers.values().stream().mapToInt(TickAccess::count).sum();
++    }
++
++    @FunctionalInterface
++    private interface PosAndContainerConsumer<T> {
++        void accept(long pos, LevelChunkTicks<T> container);
++    }
++}

@@ -1,0 +1,199 @@
+diff --git a/paper-server/build.gradle.kts b/paper-server/build.gradle.kts
+index dadf8df..07ff2ad 100644
+--- a/paper-server/build.gradle.kts
++++ b/paper-server/build.gradle.kts
+@@ -166,14 +166,15 @@ tasks.jar {
+         val gitBranch = git.exec(providers, "rev-parse", "--abbrev-ref", "HEAD").get().trim()
+         attributes(
+             "Main-Class" to "org.bukkit.craftbukkit.Main",
+-            "Implementation-Title" to "Paper",
++            "Implementation-Title" to "RiftCore",
+             "Implementation-Version" to implementationVersion,
+             "Implementation-Vendor" to date,
+             "Specification-Title" to "Paper",
+             "Specification-Version" to project.version,
+             "Specification-Vendor" to "Paper Team",
+-            "Brand-Id" to "papermc:paper",
+-            "Brand-Name" to "Paper",
++            "Brand-Id" to "riftcore:server",
++            "Brand-Name" to "RiftCore",
++            "RiftCore-Author" to "Jake_J2K",
+             "Build-Number" to (build ?: ""),
+             "Build-Time" to buildTime.toString(),
+             "Git-Branch" to gitBranch,
+@@ -317,3 +318,20 @@ fill {
+         }
+     }
+ }
++
++// RiftCore commands use the same API as this server, with an isolated plugin classloader.
++val compileRift by tasks.registering(JavaCompile::class) {
++    source(fileTree("riftcmd/src") { include("**/*.java") })
++    classpath = sourceSets.main.get().compileClasspath
++    destinationDirectory.set(layout.buildDirectory.dir("rift-classes"))
++    options.encoding = "UTF-8"
++    options.release.set(25)
++    options.compilerArgs.add("-proc:none")
++}
++val riftCommands by tasks.registering(Jar::class) {
++    from(compileRift)
++    from("riftcmd/resources")
++    archiveFileName.set("rift-commands.jar")
++    destinationDirectory.set(layout.buildDirectory.dir("rift-module"))
++}
++tasks.jar { from(riftCommands.flatMap { it.archiveFile }) { into("META-INF/rift") } }
+diff --git a/paper-server/src/main/java/ca/spottedleaf/moonrise/common/util/MoonriseCommon.java b/paper-server/src/main/java/ca/spottedleaf/moonrise/common/util/MoonriseCommon.java
+index b9f7886..4db44b9 100644
+--- a/paper-server/src/main/java/ca/spottedleaf/moonrise/common/util/MoonriseCommon.java
++++ b/paper-server/src/main/java/ca/spottedleaf/moonrise/common/util/MoonriseCommon.java
+@@ -54,7 +54,12 @@ public final class MoonriseCommon {
+             workerThreads = defaultWorkerThreads;
+         }
+ 
+-        final int ioThreads = Math.max(1, configIoThreads);
++        final int cpus = Runtime.getRuntime().availableProcessors();
++        // Keep explicit settings. Use Moonrise queues and their existing region ordering.
++        final int ioThreads = configIoThreads < 0 ? (cpus >= 12 ? 3 : cpus >= 4 ? 2 : 1) : Math.max(1, configIoThreads);
++        if (configWorkerThreads <= 0 && System.getProperty(PlatformHooks.get().getBrand() + ".WorkerThreadCount") == null) {
++            workerThreads = Math.clamp(workerThreads, cpus >= 6 ? 2 : 1, Math.max(1, cpus / 2));
++        }
+ 
+         WORKER_POOL.adjustThreadCount(workerThreads);
+         IO_POOL.adjustThreadCount(ioThreads);
+diff --git a/paper-server/src/main/java/io/papermc/paper/ServerBuildInfoImpl.java b/paper-server/src/main/java/io/papermc/paper/ServerBuildInfoImpl.java
+index 74ffdc8..b7ee463 100644
+--- a/paper-server/src/main/java/io/papermc/paper/ServerBuildInfoImpl.java
++++ b/paper-server/src/main/java/io/papermc/paper/ServerBuildInfoImpl.java
+@@ -61,7 +61,7 @@ public record ServerBuildInfoImpl(
+ 
+     @Override
+     public boolean isBrandCompatible(final @NotNull Key brandId) {
+-        return brandId.equals(this.brandId);
++        return brandId.equals(this.brandId) || brandId.equals(BRAND_PAPER_ID);
+     }
+ 
+     @Override
+@@ -94,6 +94,7 @@ public record ServerBuildInfoImpl(
+             sb.append(this.buildTime.truncatedTo(ChronoUnit.SECONDS));
+             sb.append(')');
+         }
++        if (representation == StringRepresentation.VERSION_FULL) sb.append(" | RiftCore DEV 18 by Jake_J2K");
+         return sb.toString();
+     }
+ 
+diff --git a/paper-server/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java b/paper-server/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
+index c997a5c..d289827 100644
+--- a/paper-server/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
++++ b/paper-server/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
+@@ -374,7 +374,7 @@ public class GlobalConfiguration extends ConfigurationPart {
+         @Comment("Allow mounting entities to a player in the Vanilla `/ride` command.")
+         public boolean rideCommandAllowPlayerAsVehicle = false;
+         @Comment("Send commands with namespace prefixes to clients")
+-        public boolean sendNamespacedCommands = true;
++        public boolean sendNamespacedCommands = false;
+         @Comment("Send tab completions to clients")
+         public boolean tabCompletion = true;
+         @Comment("Hide command block output from the console, regardless of the `command_block_output` game rule.")
+@@ -444,13 +444,13 @@ public class GlobalConfiguration extends ConfigurationPart {
+ 
+         @Comment("""
+             Sets the number of threads to be used for read and write operations with chunks. If any value below zero is
+-            set, only one thread will be used.""")
++            set, RiftCore uses 1 to 3 I/O threads based on the JVM processor count.""")
+         public int ioThreads = -1;
+         @Comment("""
+             Sets the number of threads to be used for parallel chunk generation. If a value below zero is set, the server
+-            will automatically determine the optimal number of threads based on the available physical CPU cores (**not
+-            logical cores**). For systems with 3 or fewer physical cores, only 1 thread will be used. In all other cases,
+-            the number of threads is capped at half of the physical cores.""")
++            will automatically determine the optimal number of threads based on the available CPU resources (including
++            JVM processor limits). With 6 or more JVM processors at least two workers are used by default, and
++            the number of threads is capped at half of the JVM processors, rounded down, with a minimum of one.""")
+         public int workerThreads = -1;
+         @Comment("Ticks a chunk stays loaded after a plugin loads it through `World#loadChunk`. Does not affect plugin chunk tickets.")
+         public int pluginLoadedChunkTimeout = 600;
+diff --git a/paper-server/src/main/java/io/papermc/paper/plugin/PluginInitializerManager.java b/paper-server/src/main/java/io/papermc/paper/plugin/PluginInitializerManager.java
+index 473c1e4..1eb4f5f 100644
+--- a/paper-server/src/main/java/io/papermc/paper/plugin/PluginInitializerManager.java
++++ b/paper-server/src/main/java/io/papermc/paper/plugin/PluginInitializerManager.java
+@@ -107,6 +107,20 @@ public class PluginInitializerManager {
+         java.util.List<Path> dirs = ((java.util.List<File>) optionSet.valuesOf("add-plugin-dir")).stream().map(File::toPath).toList();
+         dirs.forEach(pluginDir -> io.papermc.paper.plugin.util.EntrypointUtil.registerProvidersFromSource(io.papermc.paper.plugin.provider.source.DirectoryProviderSource.INSTANCE_NO_CREATE, pluginDir));
+ 
++        boolean externalRift = false;
++        for (var provider : LaunchEntryPointHandler.INSTANCE.getStorage().get(Entrypoint.PLUGIN).getRegisteredProviders()) {
++            if ("RiftCore".equalsIgnoreCase(provider.getMeta().getName())) externalRift = true;
++        }
++        if (!externalRift) {
++            try (var input = PluginInitializerManager.class.getResourceAsStream("/META-INF/rift/rift-commands.jar")) {
++                if (input == null) throw new java.io.IOException("Missing built-in RiftCore commands");
++                Path module = Files.createTempFile("rift-commands-", ".jar");
++                module.toFile().deleteOnExit();
++                Files.copy(input, module, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
++                io.papermc.paper.plugin.util.EntrypointUtil.registerProvidersFromSource(io.papermc.paper.plugin.provider.source.PluginFlagProviderSource.INSTANCE, java.util.List.of(module));
++            }
++        }
++
+         final Set<String> paperPluginNames = new TreeSet<>();
+         final Set<String> legacyPluginNames = new TreeSet<>();
+         LaunchEntryPointHandler.INSTANCE.getStorage().forEach((entrypoint, providerStorage) -> {
+diff --git a/paper-server/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/paper-server/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index a4874a3..830e9bb 100644
+--- a/paper-server/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/paper-server/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -644,6 +644,7 @@ public final class CraftServer implements Server {
+         Preconditions.checkArgument(partialName != null, "partialName cannot be null");
+ 
+         List<Player> matchedPlayers = new ArrayList<>();
++        final String needle = partialName.toLowerCase(Locale.ROOT);
+ 
+         for (Player iterPlayer : this.getOnlinePlayers()) {
+             String iterPlayerName = iterPlayer.getName();
+@@ -654,7 +655,7 @@ public final class CraftServer implements Server {
+                 matchedPlayers.add(iterPlayer);
+                 break;
+             }
+-            if (iterPlayerName.toLowerCase(Locale.ROOT).contains(partialName.toLowerCase(Locale.ROOT))) {
++            if (iterPlayerName.toLowerCase(Locale.ROOT).contains(needle)) {
+                 // Partial match
+                 matchedPlayers.add(iterPlayer);
+             }
+diff --git a/paper-server/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java b/paper-server/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+index 1d8587a..af4bf58 100644
+--- a/paper-server/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
++++ b/paper-server/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+@@ -2067,7 +2067,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+ 
+     @Override
+     public boolean canSee(org.bukkit.entity.Entity entity) {
+-        return this.equals(entity) || entity.isVisibleByDefault() ^ this.invertedVisibilityEntities.containsKey(entity.getUniqueId()); // SPIGOT-7312: Can always see self
++        return this.equals(entity) || entity.isVisibleByDefault() ^ (!this.invertedVisibilityEntities.isEmpty() && this.invertedVisibilityEntities.containsKey(entity.getUniqueId())); // SPIGOT-7312: Can always see self
+     }
+ 
+     public boolean canSeePlayer(UUID uuid) {
+diff --git a/paper-server/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java b/paper-server/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
+index 7ffb7a2..a42ced7 100644
+--- a/paper-server/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
++++ b/paper-server/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
+@@ -434,8 +434,11 @@ public class CraftScheduler implements BukkitScheduler {
+             }
+         }
+ 
++        // RiftCore: avoid quadratic duplicate scans for large bursts of queued tasks.
++        final java.util.Set<BukkitTask> seen = truePending.size() >= 32
++            ? new java.util.HashSet<>(pending) : null;
+         for (final CraftTask task : truePending) {
+-            if (task.getPeriod() >= CraftTask.NO_REPEATING && !pending.contains(task)) {
++            if (task.getPeriod() >= CraftTask.NO_REPEATING && (seen == null ? !pending.contains(task) : seen.add(task))) {
+                 pending.add(task);
+             }
+         }
+@@ -503,7 +506,7 @@ public class CraftScheduler implements BukkitScheduler {
+                 this.runners.remove(task.getTaskId());
+             }
+         }
+-        this.pending.addAll(temp);
++        if (!temp.isEmpty()) this.pending.addAll(temp);
+         temp.clear();
+         //this.debugHead = this.debugHead.getNextHead(this.currentTick); // Paper
+     }

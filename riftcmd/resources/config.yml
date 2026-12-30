@@ -1,0 +1,16 @@
+# AUTO, VANILLA, QUALITY, BALANCED, PERFORMANCE, EXTREME, CUSTOM
+profile: VANILLA
+# CUSTOM controls background file jobs only. World distances are never modified.
+background-workers: 2
+language: en
+# SURVIVAL, ANARCHY, SEMI_ANARCHY, BOXPVP, CREATIVE
+game: SURVIVAL
+worlds:
+  world:
+    game: SURVIVAL
+# Read-only on 127.0.0.1
+panel: false
+port: 8787
+
+# CLEAN hides namespace prefixes, OFF hides the command list, PAPER follows Paper settings.
+command-hints: CLEAN

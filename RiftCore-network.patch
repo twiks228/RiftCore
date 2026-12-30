@@ -1,0 +1,23 @@
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index 59f4235..23b9a99 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -941,16 +941,13 @@ public abstract class PlayerList {
+     ) {
+         for (int i = 0; i < this.players.size(); i++) {
+             ServerPlayer player = this.players.get(i);
+-            // CraftBukkit start - Test if player receiving packet can see the source of the packet
+-            if (except != null && !player.getBukkitEntity().canSee(except.getBukkitEntity())) {
+-               continue;
+-            }
+-            // CraftBukkit end
+             if (player != except && player.level().dimension() == dimension) {
+                 double xd = x - player.getX();
+                 double yd = y - player.getY();
+                 double zd = z - player.getZ();
+                 if (xd * xd + yd * yd + zd * zd < range * range) {
++                    // RiftCore: check visibility only for nearby recipients in this dimension.
++                    if (except != null && !player.getBukkitEntity().canSee(except.getBukkitEntity())) continue;
+                     player.connection.send(packet);
+                 }
+             }

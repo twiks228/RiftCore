@@ -1,0 +1,14 @@
+name: RiftCore
+version: '1.0.0-dev18'
+main: rift.Rift
+author: Jake_J2K
+api-version: '26.4.1'
+commands:
+  rift:
+    aliases: [riftcore]
+    description: RiftCore
+    permission: rift.admin
+permissions:
+  rift.admin:
+    default: op
+

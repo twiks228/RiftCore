@@ -1,0 +1,6 @@
+core/
+RiftCore-26.4.1-DEV*/
+*.jar
+*.log
+.idea/
+.gradle/
