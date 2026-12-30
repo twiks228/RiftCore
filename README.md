@@ -55,7 +55,7 @@ Edit [the defaults](riftcmd/resources/config.yml) in your installed `plugins/Rif
 
 | Layer | Current behavior |
 |---|---|
-| Simulation | Parallel preparation of scheduled tick data. World changes and redstone still share the server thread. No independent region clocks, dynamic region merging or cross-thread entity handoff. |
+| Simulation | Workers prepare scheduled tick snapshots in parallel. Large groups split by queue size, even within one area. World changes and redstone still share the server thread. No independent region clocks, dynamic region merging or cross-thread entity handoff. |
 | Mobs | Selected sensor work and path searches use snapshots with synchronous fallback. AI still runs on the server thread. |
 | Region samples | Scheduled blocks and fluids, mob AI, collisions, explosions, hopper transfers and selected POI searches. No complete per-plugin attribution. |
 | Chunks and networking | Terrain and visibility patches supplement Paper. Lighting, storage and packet delivery still rely on upstream systems. |

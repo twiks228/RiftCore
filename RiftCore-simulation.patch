@@ -1853,10 +1853,10 @@ index cac3321..9e99480 100644
 +    }
 +}
 diff --git a/net/minecraft/world/ticks/LevelTicks.java b/net/minecraft/world/ticks/LevelTicks.java
-index c67f64d..7d55093 100644
+index c67f64d..2cc2d5f 100644
 --- a/net/minecraft/world/ticks/LevelTicks.java
 +++ b/net/minecraft/world/ticks/LevelTicks.java
-@@ -1,286 +1,487 @@
+@@ -1,286 +1,508 @@
 -package net.minecraft.world.ticks;
 -
 -import it.unimi.dsi.fastutil.longs.Long2LongMap;
@@ -2270,12 +2270,35 @@ index c67f64d..7d55093 100644
 +    private static final boolean LOOKAHEAD=!Boolean.getBoolean("rift.noLookahead");
 +    // Distribute independent snapshot jobs by 32x32 chunk region. Limit only
 +    // speculative copies, never the number of game events that may execute.
++    // Only partition private snapshots. The global queue retains the vanilla ordering.
++    private static final java.util.concurrent.atomic.LongAdder splitJobs = new java.util.concurrent.atomic.LongAdder();
++    private void dispatchPlans(List<LevelChunkTicks.Plan<T>> plans, long time, boolean ahead) {
++        if (plans.isEmpty()) return;
++        int weight = 0;
++        for (var plan : plans) weight += plan.queue.size();
++        int target = Math.max(2048, weight / REGION_THREADS);
++        int start = 0, cost = 0;
++        for (int i = 0; i < plans.size(); ++i) {
++            cost += plans.get(i).queue.size();
++            if (cost < target && i + 1 < plans.size()) continue;
++            final int from = start, end = i + 1;
++            if (from != 0) splitJobs.increment();
++            REGIONS.execute(() -> {
++                for (int j = from; j < end; ++j) {
++                    var plan = plans.get(j);
++                    if (ahead) plan.prepareWindow(time);
++                    else plan.prepare(time);
++                }
++            });
++            start = end;
++            cost = 0;
++        }
++    }
++
 +    private void submitForecasts(long time, Long2ObjectMap<List<LevelChunkTicks.Plan<T>>> regions) {
 +        for (var batch:regions.values()) {
 +            aheadSent.add(batch.size());
-+            REGIONS.execute(()->{
-+                for (var snapshot:batch) snapshot.prepareWindow(time);
-+            });
++            dispatchPlans(batch, time, true);
 +        }
 +    }
 +    static final java.util.concurrent.atomic.LongAdder acceptedPlans=new java.util.concurrent.atomic.LongAdder();
@@ -2284,7 +2307,7 @@ index c67f64d..7d55093 100644
 +    private static final java.util.concurrent.atomic.LongAdder orderedQueues=new java.util.concurrent.atomic.LongAdder();
 +    public static String riftStats() {
 +        return "queues workerAccepted="+acceptedPlans.sum()+" late="+latePlans.sum()
-+            +" ordered="+orderedQueues.sum()+" denseTicks="+denseTicks.sum()
++            +" splitJobs="+splitJobs.sum()+" ordered="+orderedQueues.sum()+" denseTicks="+denseTicks.sum()
 +            +" aheadSent="+aheadSent.sum()+" aheadUsed="+aheadUsed.sum()+" chained="+chained.sum()+" skippedScans="+idleScans.sum();
 +    }
 +
@@ -2339,7 +2362,7 @@ index c67f64d..7d55093 100644
 +            long region = ChunkPos.pack(pos.getX() >> 9, pos.getZ() >> 9);
 +            groups.computeIfAbsent(region, key -> new ArrayList<>()).add(c);
 +        }
-+        if (groups.size() < 2) return;
++        // Even a single busy region can span several independent chunk queues.
 +        // No live container is handed to the pool. Snapshot only dense queues
 +        // and only if the previous batch has drained. The global budget above
 +        // guarantees every staged container is polled in this collection pass.
@@ -2361,9 +2384,7 @@ index c67f64d..7d55093 100644
 +                if (c.stageOrdered(now)) orderedQueues.increment();
 +                else if (c!=first) plans.add(c.snapshotPlan());
 +            }
-+            if (!plans.isEmpty()) REGIONS.execute(() -> {
-+                for (var plan : plans) plan.prepare(now);
-+            });
++            dispatchPlans(plans, now, false);
 +            if (System.nanoTime() - begin > 1_000_000L) {
 +                regionCooldown = 100;
 +                break;
